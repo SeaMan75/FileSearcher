@@ -320,6 +320,7 @@ impl FileSearcherApp {
     }
 
     fn load_file_preview(&mut self, path: &str, matched: &[(u64, String)]) {
+        self.selected_file = Some(path.to_string());  // ← добавить эту строку
         if let Ok(c) = std::fs::read_to_string(path) {
             self.file_content = c;
             self.matched_lines = matched.iter().map(|(n, _)| *n).collect();
