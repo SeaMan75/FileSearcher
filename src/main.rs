@@ -12,6 +12,7 @@ use tantivy::{Index, TantivyDocument, doc};
 
 const MAX_DEPTH: usize = 30;
 const CONFIG_FILE: &str = "./filesearcher.cfg";
+const MAX_HISTORY: usize = 50;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Phase {
@@ -96,7 +97,6 @@ impl SearchIndex {
     }
 }
 
-// Стадия 1: собрать список файлов (только readdir, без чтения контента).
 fn collect_files(
     root: &PathBuf,
     exts: &[String],
@@ -156,6 +156,9 @@ struct FileSearcherApp {
     progress: Arc<Mutex<IndexProgress>>,
     stop: Arc<AtomicBool>,
     cancel_confirm: bool,
+    search_history: Vec<String>,
+    show_history: bool,
+    scroll_to_first_match: bool,
 }
 
 impl Default for FileSearcherApp {
@@ -174,18 +177,33 @@ impl Default for FileSearcherApp {
             progress: Arc::new(Mutex::new(IndexProgress::default())),
             stop: Arc::new(AtomicBool::new(false)),
             cancel_confirm: false,
+            search_history: Vec::new(),
+            show_history: false,
+            scroll_to_first_match: false,
         };
         if let Ok(data) = std::fs::read_to_string(CONFIG_FILE) {
-            let mut lines = data.lines();
-            if let Some(p) = lines.next() {
-                if !p.is_empty() {
-                    app.index_path = p.to_string();
-                }
+            let all_lines: Vec<&str> = data.lines().collect();
+            let mut idx = 0;
+            if idx < all_lines.len() && !all_lines[idx].is_empty() {
+                app.index_path = all_lines[idx].to_string();
             }
-            if let Some(e) = lines.next() {
-                app.extensions = e.to_string();
+            idx += 1;
+            if idx < all_lines.len() {
+                app.extensions = all_lines[idx].to_string();
             }
-            app.folders = lines.map(PathBuf::from).collect();
+            idx += 1;
+            while idx < all_lines.len() && !all_lines[idx].is_empty() {
+                app.folders.push(PathBuf::from(all_lines[idx]));
+                idx += 1;
+            }
+            // пропускаем разделитель
+            while idx < all_lines.len() && all_lines[idx].is_empty() {
+                idx += 1;
+            }
+            while idx < all_lines.len() {
+                app.search_history.push(all_lines[idx].to_string());
+                idx += 1;
+            }
         }
         app
     }
@@ -202,7 +220,27 @@ impl FileSearcherApp {
             s.push_str(&f.to_string_lossy());
             s.push('\n');
         }
+        s.push('\n'); // разделитель
+        for h in &self.search_history {
+            s.push_str(h);
+            s.push('\n');
+        }
         let _ = std::fs::write(CONFIG_FILE, s);
+    }
+
+    fn add_to_history(&mut self, query: String) {
+        if query.trim().is_empty() {
+            return;
+        }
+        // Удаляем дубликаты
+        self.search_history.retain(|h| h != &query);
+        // Добавляем в начало
+        self.search_history.insert(0, query);
+        // Ограничиваем размер
+        if self.search_history.len() > MAX_HISTORY {
+            self.search_history.truncate(MAX_HISTORY);
+        }
+        self.save_config();
     }
 
     fn run_indexing(&mut self) {
@@ -247,7 +285,6 @@ impl FileSearcherApp {
                 }
             };
 
-            // стадия 1 — список
             let mut files: Vec<PathBuf> = Vec::new();
             for f in &folders {
                 if stop.load(Ordering::Relaxed) {
@@ -262,7 +299,6 @@ impl FileSearcherApp {
                 return;
             }
 
-            // стадия 2 — индексация по готовому списку
             progress.lock().unwrap().phase = Some(Phase::Indexing);
             let mut writer = match idx.index.writer(50_000_000) {
                 Ok(w) => w,
@@ -314,19 +350,22 @@ impl FileSearcherApp {
             Ok(r) => {
                 self.results = r;
                 self.status = format!("Найдено файлов: {}", self.results.len());
+                self.add_to_history(self.query.clone());
             }
             Err(e) => self.status = format!("Ошибка поиска: {}", e),
         }
     }
 
     fn load_file_preview(&mut self, path: &str, matched: &[(u64, String)]) {
-        self.selected_file = Some(path.to_string());  // ← добавить эту строку
+        self.selected_file = Some(path.to_string());
         if let Ok(c) = std::fs::read_to_string(path) {
             self.file_content = c;
             self.matched_lines = matched.iter().map(|(n, _)| *n).collect();
+            self.scroll_to_first_match = true;
         } else {
             self.file_content = "Не удалось прочитать файл".to_string();
             self.matched_lines.clear();
+            self.scroll_to_first_match = false;
         }
     }
 }
@@ -445,12 +484,57 @@ impl eframe::App for FileSearcherApp {
 
                 ui.separator();
                 ui.heading("Поиск");
+
+                // Строка поиска с кнопкой истории
                 ui.horizontal(|ui| {
-                    ui.text_edit_singleline(&mut self.query);
+                    let response = ui.add_sized(
+                        [250.0, 20.0],
+                        egui::TextEdit::singleline(&mut self.query).hint_text("Введите запрос..."),
+                    );
+                    if response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        if !self.query.is_empty() {
+                            self.run_search();
+                        }
+                    }
+                    if ui.button("🕐").clicked() {
+                        self.show_history = !self.show_history;
+                    }
                     if ui.button("Найти").clicked() && !self.query.is_empty() {
                         self.run_search();
                     }
                 });
+
+                // Выпадающий список истории
+                if self.show_history && !self.search_history.is_empty() {
+                    egui::Frame::popup(&ctx.style()).show(ui, |ui| {
+                        ui.set_max_width(280.0);
+                        let mut clicked_hist: Option<String> = None;
+                        let mut clear_clicked = false;
+                        for (idx, hist) in self.search_history.iter().enumerate() {
+                            if ui.button(hist).clicked() {
+                                clicked_hist = Some(hist.clone());
+                            }
+                            if idx < 5 {
+                                ui.separator();
+                            }
+                        }
+                        if ui.button("Очистить историю").clicked() {
+                            clear_clicked = true;
+                        }
+
+                        if let Some(q) = clicked_hist {
+                            self.query = q;
+                            self.show_history = false;
+                            self.run_search();
+                        }
+                        if clear_clicked {
+                            self.search_history.clear();
+                            self.show_history = false;
+                            self.save_config();
+                        }
+                    });
+                }
+
                 ui.add_space(8.0);
                 ui.label(&self.status);
                 ui.separator();
@@ -487,20 +571,44 @@ impl eframe::App for FileSearcherApp {
                     ui.label(path.as_str());
                 });
                 ui.separator();
-                egui::ScrollArea::vertical()
-                    .auto_shrink(false)
-                    .show(ui, |ui| {
-                        for (i, line) in self.file_content.lines().enumerate() {
-                            if self.matched_lines.contains(&(i as u64)) {
-                                ui.colored_label(
-                                    egui::Color32::from_rgb(220, 200, 50),
-                                    format!("{:>4}: {}", i + 1, line),
-                                );
-                            } else {
-                                ui.label(format!("{:>4}: {}", i + 1, line));
+
+                let scroll_area = egui::ScrollArea::vertical().auto_shrink(false);
+                scroll_area.show(ui, |ui| {
+                    let mut first_match_y = None;
+                    for (i, line) in self.file_content.lines().enumerate() {
+                        let is_match = self.matched_lines.contains(&(i as u64));
+                        if is_match {
+                            // Яркая подсветка найденных строк
+                            ui.add_space(4.0);
+                            ui.colored_label(
+                                egui::Color32::from_rgb(255, 200, 0),
+                                egui::RichText::new(format!("{:>4}: {}", i + 1, line))
+                                    .strong()
+                                    .size(14.0),
+                            );
+                            ui.add_space(4.0);
+                            if first_match_y.is_none() {
+                                first_match_y = Some(ui.cursor().min.y);
                             }
+                        } else {
+                            ui.label(format!("{:>4}: {}", i + 1, line));
                         }
-                    });
+                    }
+
+                    // Автопрокрутка к первому совпадению
+                    if self.scroll_to_first_match {
+                        if let Some(y) = first_match_y {
+                            ui.scroll_to_rect(
+                                egui::Rect::from_min_max(
+                                    egui::pos2(0.0, y - 100.0),
+                                    egui::pos2(ui.available_width(), y + 50.0),
+                                ),
+                                None,
+                            );
+                        }
+                        self.scroll_to_first_match = false;
+                    }
+                });
             } else {
                 ui.centered_and_justified(|ui| {
                     ui.label("Выберите файл из результатов поиска");
