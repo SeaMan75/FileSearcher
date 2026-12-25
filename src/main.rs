@@ -2,23 +2,32 @@ use eframe::egui;
 use rfd::FileDialog;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use tantivy::collector::TopDocs;
 use tantivy::query::QueryParser;
 use tantivy::schema::*;
-use tantivy::{Index, IndexWriter, TantivyDocument, doc};
+use tantivy::{Index, TantivyDocument, doc};
 
-// ---------- прогресс индексации (общий для потока и GUI) ----------
+const MAX_DEPTH: usize = 30;
+const CONFIG_FILE: &str = "./filesearcher.cfg";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    Collecting,
+    Indexing,
+}
+
 #[derive(Default)]
 struct IndexProgress {
     total: usize,
     done: usize,
+    phase: Option<Phase>,
     finished: bool,
     error: Option<String>,
 }
 
-// ---------- ИНДЕКС ----------
 struct SearchIndex {
     index: Index,
     content_field: Field,
@@ -28,14 +37,12 @@ struct SearchIndex {
 
 impl SearchIndex {
     fn new(index_path: &PathBuf) -> tantivy::Result<Self> {
-        let mut schema_builder = Schema::builder();
-        let content_field = schema_builder.add_text_field("content", TEXT | STORED);
-        let path_field = schema_builder.add_text_field("path", STRING | STORED);
-        let line_field = schema_builder.add_u64_field("line", STORED);
-        let schema = schema_builder.build();
+        let mut sb = Schema::builder();
+        let content_field = sb.add_text_field("content", TEXT | STORED);
+        let path_field = sb.add_text_field("path", STRING | STORED);
+        let line_field = sb.add_u64_field("line", STORED);
+        let schema = sb.build();
 
-        // tantivy 0.22 create_in_dir НЕ создаёт папку — открывает существующую.
-        // Поэтому гарантируем её наличие сами.
         std::fs::create_dir_all(index_path)
             .map_err(|e| tantivy::TantivyError::IoError(e.into()))?;
 
@@ -59,103 +66,82 @@ impl SearchIndex {
         })
     }
 
-    // Индексация готового списка файлов с обновлением прогресса.
-    fn index_file_list(
-        &self,
-        files: &[PathBuf],
-        progress: &Arc<Mutex<IndexProgress>>,
-    ) -> tantivy::Result<usize> {
-        let mut writer: IndexWriter = self.index.writer(50_000_000)?;
-        writer.delete_all_documents()?;
-
-        let mut count = 0;
-        for file_path in files {
-            if let Ok(content) = std::fs::read_to_string(file_path) {
-                for (line_idx, line) in content.lines().enumerate() {
-                    if !line.trim().is_empty() {
-                        let _ = writer.add_document(doc!(
-                            self.content_field => line.to_string(),
-                            self.path_field => file_path.to_string_lossy().to_string(),
-                            self.line_field => line_idx as u64,
-                        ));
-                    }
-                }
-                count += 1;
-                progress.lock().unwrap().done = count;
-            }
-        }
-        writer.commit()?;
-        Ok(count)
-    }
-
-    fn search(&self, query_text: &str) -> tantivy::Result<BTreeMap<String, Vec<(u64, String)>>> {
+    fn search(&self, q: &str) -> tantivy::Result<BTreeMap<String, Vec<(u64, String)>>> {
         let reader = self.index.reader()?;
         let searcher = reader.searcher();
-        let query_parser = QueryParser::for_index(&self.index, vec![self.content_field]);
-        let query = query_parser.parse_query(query_text)?;
-        let top_docs = searcher.search(&query, &TopDocs::with_limit(1000))?;
+        let qp = QueryParser::for_index(&self.index, vec![self.content_field]);
+        let query = qp.parse_query(q)?;
+        let top = searcher.search(&query, &TopDocs::with_limit(1000))?;
 
-        let mut results: BTreeMap<String, Vec<(u64, String)>> = BTreeMap::new();
-        for (_score, doc_address) in top_docs {
-            let doc: TantivyDocument = searcher.doc(doc_address)?;
-            let path = doc
+        let mut res: BTreeMap<String, Vec<(u64, String)>> = BTreeMap::new();
+        for (_s, addr) in top {
+            let d: TantivyDocument = searcher.doc(addr)?;
+            let path = d
                 .get_first(self.path_field)
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .to_string();
-            let line_num = doc
+            let ln = d
                 .get_first(self.line_field)
                 .and_then(|v| v.as_u64())
                 .unwrap_or(0);
-            let content = doc
+            let txt = d
                 .get_first(self.content_field)
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .to_string();
-            results.entry(path).or_default().push((line_num, content));
+            res.entry(path).or_default().push((ln, txt));
         }
-        Ok(results)
+        Ok(res)
     }
 }
 
-// ---------- обход папок ----------
-fn walk_dir(root: &PathBuf, extensions: &[String]) -> Vec<PathBuf> {
-    let mut files = Vec::new();
-    if !root.is_dir() {
-        return files;
+// Стадия 1: собрать список файлов (только readdir, без чтения контента).
+fn collect_files(
+    root: &PathBuf,
+    exts: &[String],
+    depth: usize,
+    stop: &AtomicBool,
+    out: &mut Vec<PathBuf>,
+    progress: &Arc<Mutex<IndexProgress>>,
+) {
+    if stop.load(Ordering::Relaxed) || depth > MAX_DEPTH {
+        return;
     }
-    if let Ok(entries) = std::fs::read_dir(root) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_dir() {
-                files.extend(walk_dir(&path, extensions));
-            } else if path.is_file() {
-                let ok = if extensions.is_empty() {
-                    true
-                } else {
-                    path.extension()
-                        .and_then(|e| e.to_str())
-                        .map(|e| extensions.iter().any(|x| x == &e.to_lowercase()))
-                        .unwrap_or(false)
-                };
-                if ok {
-                    files.push(path);
+    let entries = match std::fs::read_dir(root) {
+        Ok(e) => e,
+        Err(_) => return,
+    };
+    for entry in entries.flatten() {
+        if stop.load(Ordering::Relaxed) {
+            return;
+        }
+        let path = entry.path();
+        let ft = match entry.file_type() {
+            Ok(t) => t,
+            Err(_) => continue,
+        };
+        if ft.is_dir() {
+            collect_files(&path, exts, depth + 1, stop, out, progress);
+        } else if ft.is_file() {
+            let ok = if exts.is_empty() {
+                true
+            } else {
+                path.extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| exts.iter().any(|x| x == &e.to_lowercase()))
+                    .unwrap_or(false)
+            };
+            if ok {
+                out.push(path);
+                if out.len() % 256 == 0 {
+                    progress.lock().unwrap().total = out.len();
                 }
             }
         }
     }
-    files
 }
 
-fn collect_files(folders: &[PathBuf], extensions: &[String]) -> Vec<PathBuf> {
-    let mut all = Vec::new();
-    for f in folders {
-        all.extend(walk_dir(f, extensions));
-    }
-    all
-}
-
-// ---------- ПРИЛОЖЕНИЕ ----------
 struct FileSearcherApp {
     folders: Vec<PathBuf>,
     extensions: String,
@@ -168,11 +154,13 @@ struct FileSearcherApp {
     status: String,
     is_indexing: bool,
     progress: Arc<Mutex<IndexProgress>>,
+    stop: Arc<AtomicBool>,
+    cancel_confirm: bool,
 }
 
 impl Default for FileSearcherApp {
     fn default() -> Self {
-        Self {
+        let mut app = Self {
             folders: Vec::new(),
             extensions: String::new(),
             index_path: "./search_index".to_string(),
@@ -184,33 +172,222 @@ impl Default for FileSearcherApp {
             status: "Готов к работе".to_string(),
             is_indexing: false,
             progress: Arc::new(Mutex::new(IndexProgress::default())),
+            stop: Arc::new(AtomicBool::new(false)),
+            cancel_confirm: false,
+        };
+        if let Ok(data) = std::fs::read_to_string(CONFIG_FILE) {
+            let mut lines = data.lines();
+            if let Some(p) = lines.next() {
+                if !p.is_empty() {
+                    app.index_path = p.to_string();
+                }
+            }
+            if let Some(e) = lines.next() {
+                app.extensions = e.to_string();
+            }
+            app.folders = lines.map(PathBuf::from).collect();
+        }
+        app
+    }
+}
+
+impl FileSearcherApp {
+    fn save_config(&self) {
+        let mut s = String::new();
+        s.push_str(&self.index_path);
+        s.push('\n');
+        s.push_str(&self.extensions);
+        s.push('\n');
+        for f in &self.folders {
+            s.push_str(&f.to_string_lossy());
+            s.push('\n');
+        }
+        let _ = std::fs::write(CONFIG_FILE, s);
+    }
+
+    fn run_indexing(&mut self) {
+        let extensions: Vec<String> = self
+            .extensions
+            .split(',')
+            .map(|s| {
+                s.trim()
+                    .trim_start_matches('*')
+                    .trim_start_matches('.')
+                    .to_lowercase()
+            })
+            .filter(|s| !s.is_empty())
+            .collect();
+
+        self.save_config();
+        let folders = self.folders.clone();
+        let index_path = PathBuf::from(&self.index_path);
+        let progress = self.progress.clone();
+        let stop = Arc::new(AtomicBool::new(false));
+        self.stop = stop.clone();
+        {
+            *progress.lock().unwrap() = IndexProgress {
+                phase: Some(Phase::Collecting),
+                ..Default::default()
+            };
+        }
+        self.is_indexing = true;
+        self.cancel_confirm = false;
+        self.status = "Собираю список файлов…".to_string();
+        self.results.clear();
+
+        thread::spawn(move || {
+            let _ = std::fs::remove_dir_all(&index_path);
+            let idx = match SearchIndex::new(&index_path) {
+                Ok(i) => i,
+                Err(e) => {
+                    let mut p = progress.lock().unwrap();
+                    p.finished = true;
+                    p.error = Some(e.to_string());
+                    return;
+                }
+            };
+
+            // стадия 1 — список
+            let mut files: Vec<PathBuf> = Vec::new();
+            for f in &folders {
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                collect_files(f, &extensions, 0, &stop, &mut files, &progress);
+            }
+            progress.lock().unwrap().total = files.len();
+            if stop.load(Ordering::Relaxed) {
+                let mut p = progress.lock().unwrap();
+                p.finished = true;
+                return;
+            }
+
+            // стадия 2 — индексация по готовому списку
+            progress.lock().unwrap().phase = Some(Phase::Indexing);
+            let mut writer = match idx.index.writer(50_000_000) {
+                Ok(w) => w,
+                Err(e) => {
+                    let mut p = progress.lock().unwrap();
+                    p.finished = true;
+                    p.error = Some(e.to_string());
+                    return;
+                }
+            };
+            let _ = writer.delete_all_documents();
+            for file_path in &files {
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                if let Ok(content) = std::fs::read_to_string(file_path) {
+                    for (li, line) in content.lines().enumerate() {
+                        if !line.trim().is_empty() {
+                            let _ = writer.add_document(doc!(
+                                idx.content_field => line.to_string(),
+                                idx.path_field => file_path.to_string_lossy().to_string(),
+                                idx.line_field => li as u64,
+                            ));
+                        }
+                    }
+                    progress.lock().unwrap().done += 1;
+                }
+            }
+            let committed = writer.commit();
+            let mut p = progress.lock().unwrap();
+            p.finished = true;
+            if let Err(e) = committed {
+                p.error = Some(e.to_string());
+            }
+        });
+    }
+
+    fn run_search(&mut self) {
+        self.save_config();
+        let index_path = PathBuf::from(&self.index_path);
+        let indexer = match SearchIndex::open(&index_path) {
+            Ok(i) => i,
+            Err(_) => {
+                self.status = "Индекс ещё не создан. Нажмите «Обновить индекс».".to_string();
+                return;
+            }
+        };
+        match indexer.search(&self.query) {
+            Ok(r) => {
+                self.results = r;
+                self.status = format!("Найдено файлов: {}", self.results.len());
+            }
+            Err(e) => self.status = format!("Ошибка поиска: {}", e),
+        }
+    }
+
+    fn load_file_preview(&mut self, path: &str, matched: &[(u64, String)]) {
+        if let Ok(c) = std::fs::read_to_string(path) {
+            self.file_content = c;
+            self.matched_lines = matched.iter().map(|(n, _)| *n).collect();
+        } else {
+            self.file_content = "Не удалось прочитать файл".to_string();
+            self.matched_lines.clear();
         }
     }
 }
 
 impl eframe::App for FileSearcherApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        // Фоновая индексация: обновляем прогресс и просим перерисовку.
+        if self.cancel_confirm && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.cancel_confirm = false;
+        }
+
         if self.is_indexing {
-            let (done, total, finished, err) = {
+            let (done, total, phase, finished, err) = {
                 let p = self.progress.lock().unwrap();
-                (p.done, p.total, p.finished, p.error.clone())
+                (p.done, p.total, p.phase, p.finished, p.error.clone())
             };
-            let frac = if total > 0 {
-                done as f32 / total as f32
-            } else {
-                0.0
-            };
-            egui::Window::new("Индексация")
-                .collapsible(false)
-                .resizable(false)
-                .show(ctx, |ui| {
-                    ui.add(egui::ProgressBar::new(frac).text(format!("{} / {}", done, total)));
+            let stopped = self.stop.load(Ordering::Relaxed);
+
+            egui::TopBottomPanel::top("index_bar").show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    match phase {
+                        Some(Phase::Collecting) => {
+                            ui.label(format!("Собираю список файлов: {}", total));
+                        }
+                        Some(Phase::Indexing) => {
+                            let frac = if total > 0 {
+                                done as f32 / total as f32
+                            } else {
+                                0.0
+                            };
+                            ui.add(
+                                egui::ProgressBar::new(frac)
+                                    .text(format!("Индексация {}/{}", done, total)),
+                            );
+                        }
+                        None => {
+                            ui.label("Подготовка…");
+                        }
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if !self.cancel_confirm {
+                            if ui.button("Прервать").clicked() {
+                                self.cancel_confirm = true;
+                            }
+                        } else {
+                            ui.visuals_mut().override_text_color = Some(egui::Color32::WHITE);
+                            let btn = egui::Button::new("Прервать?")
+                                .fill(egui::Color32::from_rgb(180, 40, 40));
+                            if ui.add(btn).clicked() {
+                                self.stop.store(true, Ordering::Relaxed);
+                                self.cancel_confirm = false;
+                            }
+                            ui.visuals_mut().override_text_color = None;
+                        }
+                    });
                 });
+            });
+
             if finished {
                 self.is_indexing = false;
                 self.status = match err {
                     Some(e) => format!("Ошибка индексации: {}", e),
+                    None if stopped => format!("Индексация прервана. Файлов: {}", done),
                     None => format!("Проиндексировано файлов: {}", done),
                 };
             } else {
@@ -235,6 +412,7 @@ impl eframe::App for FileSearcherApp {
                         ui.label(short);
                         if ui.small_button("x").clicked() {
                             self.folders.retain(|f| f != &folder);
+                            self.save_config();
                         }
                     });
                 }
@@ -242,6 +420,7 @@ impl eframe::App for FileSearcherApp {
                     if let Some(folder) = FileDialog::new().pick_folder() {
                         if !self.folders.contains(&folder) {
                             self.folders.push(folder);
+                            self.save_config();
                         }
                     }
                 }
@@ -262,9 +441,6 @@ impl eframe::App for FileSearcherApp {
                 {
                     self.run_indexing();
                 }
-                if self.is_indexing {
-                    ui.label("Идёт индексация…");
-                }
 
                 ui.separator();
                 ui.heading("Поиск");
@@ -279,26 +455,26 @@ impl eframe::App for FileSearcherApp {
                 ui.separator();
                 ui.label(format!("Найдено файлов: {}", self.results.len()));
 
-                let mut clicked_file: Option<(String, Vec<(u64, String)>)> = None;
+                let mut clicked: Option<(String, Vec<(u64, String)>)> = None;
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     for (path, lines) in &self.results {
-                        let file_name = path
+                        let name = path
                             .rsplit('\\')
                             .next()
                             .or_else(|| path.rsplit('/').next())
                             .unwrap_or(path);
-                        ui.collapsing(file_name, |ui| {
+                        ui.collapsing(name, |ui| {
                             ui.label(path.as_str());
-                            for (line_num, content) in lines {
-                                let text = format!("{:>4}: {}", line_num + 1, content);
-                                if ui.button(&text).clicked() {
-                                    clicked_file = Some((path.clone(), lines.clone()));
+                            for (ln, content) in lines {
+                                let t = format!("{:>4}: {}", ln + 1, content);
+                                if ui.button(&t).clicked() {
+                                    clicked = Some((path.clone(), lines.clone()));
                                 }
                             }
                         });
                     }
                 });
-                if let Some((path, lines)) = clicked_file {
+                if let Some((path, lines)) = clicked {
                     self.load_file_preview(&path, &lines);
                 }
             });
@@ -330,91 +506,6 @@ impl eframe::App for FileSearcherApp {
                 });
             }
         });
-    }
-}
-
-impl FileSearcherApp {
-    fn run_indexing(&mut self) {
-        let extensions: Vec<String> = self
-            .extensions
-            .split(',')
-            .map(|s| {
-                s.trim()
-                    .trim_start_matches('*')
-                    .trim_start_matches('.')
-                    .to_lowercase()
-            })
-            .filter(|s| !s.is_empty())
-            .collect();
-
-        let folders = self.folders.clone();
-        let index_path = PathBuf::from(&self.index_path);
-        let progress = self.progress.clone();
-        {
-            *progress.lock().unwrap() = IndexProgress::default();
-        }
-        self.is_indexing = true;
-        self.status = "Индексация…".to_string();
-        self.results.clear();
-
-        thread::spawn(move || {
-            // свежий индекс: сносим старую папку, создаём заново
-            let _ = std::fs::remove_dir_all(&index_path);
-            match SearchIndex::new(&index_path) {
-                Ok(idx) => {
-                    let files = collect_files(&folders, &extensions);
-                    {
-                        progress.lock().unwrap().total = files.len();
-                    }
-                    match idx.index_file_list(&files, &progress) {
-                        Ok(count) => {
-                            let mut p = progress.lock().unwrap();
-                            p.done = count;
-                            p.finished = true;
-                            p.error = None;
-                        }
-                        Err(e) => {
-                            let mut p = progress.lock().unwrap();
-                            p.finished = true;
-                            p.error = Some(e.to_string());
-                        }
-                    }
-                }
-                Err(e) => {
-                    let mut p = progress.lock().unwrap();
-                    p.finished = true;
-                    p.error = Some(e.to_string());
-                }
-            }
-        });
-    }
-
-    fn run_search(&mut self) {
-        let index_path = PathBuf::from(&self.index_path);
-        let indexer = match SearchIndex::open(&index_path) {
-            Ok(idx) => idx,
-            Err(_) => {
-                self.status = "Индекс ещё не создан. Нажмите «Обновить индекс».".to_string();
-                return;
-            }
-        };
-        match indexer.search(&self.query) {
-            Ok(results) => {
-                self.results = results;
-                self.status = format!("Найдено файлов: {}", self.results.len());
-            }
-            Err(e) => self.status = format!("Ошибка поиска: {}", e),
-        }
-    }
-
-    fn load_file_preview(&mut self, path: &str, matched: &[(u64, String)]) {
-        if let Ok(content) = std::fs::read_to_string(path) {
-            self.file_content = content;
-            self.matched_lines = matched.iter().map(|(n, _)| *n).collect();
-        } else {
-            self.file_content = "Не удалось прочитать файл".to_string();
-            self.matched_lines.clear();
-        }
     }
 }
 
