@@ -1,3 +1,4 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod archive_parser;
 mod office_parser;
 mod pdf_parser;
