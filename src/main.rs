@@ -9,8 +9,6 @@ use tantivy::collector::TopDocs;
 use tantivy::query::QueryParser;
 use tantivy::schema::*;
 use tantivy::{Index, TantivyDocument, doc};
-
-const MAX_DEPTH: usize = 30;
 const CONFIG_FILE: &str = "./filesearcher.cfg";
 const MAX_HISTORY: usize = 50;
 
@@ -97,6 +95,8 @@ impl SearchIndex {
     }
 }
 
+use walkdir::WalkDir;
+
 fn collect_files(
     root: &PathBuf,
     exts: &[String],
@@ -105,25 +105,16 @@ fn collect_files(
     out: &mut Vec<PathBuf>,
     progress: &Arc<Mutex<IndexProgress>>,
 ) {
-    if stop.load(Ordering::Relaxed) || depth > MAX_DEPTH {
-        return;
-    }
-    let entries = match std::fs::read_dir(root) {
-        Ok(e) => e,
-        Err(_) => return,
-    };
-    for entry in entries.flatten() {
+    for entry in WalkDir::new(root).max_depth(depth).follow_links(false) {
         if stop.load(Ordering::Relaxed) {
-            return;
+            break;
         }
-        let path = entry.path();
-        let ft = match entry.file_type() {
-            Ok(t) => t,
+        let entry = match entry {
+            Ok(e) => e,
             Err(_) => continue,
         };
-        if ft.is_dir() {
-            collect_files(&path, exts, depth + 1, stop, out, progress);
-        } else if ft.is_file() {
+        if entry.file_type().is_file() {
+            let path = entry.path().to_path_buf();
             let ok = if exts.is_empty() {
                 true
             } else {
@@ -181,6 +172,7 @@ impl Default for FileSearcherApp {
             show_history: false,
             scroll_to_first_match: false,
         };
+
         if let Ok(data) = std::fs::read_to_string(CONFIG_FILE) {
             let all_lines: Vec<&str> = data.lines().collect();
             let mut idx = 0;
@@ -196,7 +188,6 @@ impl Default for FileSearcherApp {
                 app.folders.push(PathBuf::from(all_lines[idx]));
                 idx += 1;
             }
-            // пропускаем разделитель
             while idx < all_lines.len() && all_lines[idx].is_empty() {
                 idx += 1;
             }
@@ -220,7 +211,7 @@ impl FileSearcherApp {
             s.push_str(&f.to_string_lossy());
             s.push('\n');
         }
-        s.push('\n'); // разделитель
+        s.push('\n');
         for h in &self.search_history {
             s.push_str(h);
             s.push('\n');
@@ -232,11 +223,8 @@ impl FileSearcherApp {
         if query.trim().is_empty() {
             return;
         }
-        // Удаляем дубликаты
         self.search_history.retain(|h| h != &query);
-        // Добавляем в начало
         self.search_history.insert(0, query);
-        // Ограничиваем размер
         if self.search_history.len() > MAX_HISTORY {
             self.search_history.truncate(MAX_HISTORY);
         }
@@ -286,12 +274,29 @@ impl FileSearcherApp {
             };
 
             let mut files: Vec<PathBuf> = Vec::new();
-            for f in &folders {
-                if stop.load(Ordering::Relaxed) {
-                    break;
+            if folders.len() == 1 {
+                collect_files(&folders[0], &extensions, 0, &stop, &mut files, &progress);
+            } else {
+                // Параллельный обход папок верхнего уровня
+                let (tx, rx) = std::sync::mpsc::channel();
+                for folder in folders {
+                    let tx = tx.clone();
+                    let stop = stop.clone();
+                    let progress = progress.clone();
+                    let extensions = extensions.clone();
+                    thread::spawn(move || {
+                        let mut local_files = Vec::new();
+                        collect_files(&folder, &extensions, 0, &stop, &mut local_files, &progress);
+                        let _ = tx.send(local_files);
+                    });
                 }
-                collect_files(f, &extensions, 0, &stop, &mut files, &progress);
+
+                drop(tx);
+                for local_files in rx {
+                    files.extend(local_files);
+                }
             }
+
             progress.lock().unwrap().total = files.len();
             if stop.load(Ordering::Relaxed) {
                 let mut p = progress.lock().unwrap();
@@ -310,22 +315,61 @@ impl FileSearcherApp {
                 }
             };
             let _ = writer.delete_all_documents();
-            for file_path in &files {
+
+            // Параллельное чтение файлов через каналы
+            let (tx, rx) = std::sync::mpsc::channel();
+            let num_threads = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(4)
+                .min(8);
+            let chunk_size = files.len() / num_threads + 1;
+
+            // Разбиваем на owned chunks
+            let mut chunks: Vec<Vec<PathBuf>> = Vec::new();
+            let mut current_chunk = Vec::new();
+            for file_path in files {
+                current_chunk.push(file_path);
+                if current_chunk.len() >= chunk_size {
+                    chunks.push(current_chunk);
+                    current_chunk = Vec::new();
+                }
+            }
+            if !current_chunk.is_empty() {
+                chunks.push(current_chunk);
+            }
+
+            for chunk in chunks {
+                let tx = tx.clone();
+                let stop = stop.clone();
+                thread::spawn(move || {
+                    for file_path in chunk {
+                        if stop.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        if let Ok(content) = std::fs::read_to_string(&file_path) {
+                            let _ = tx.send((file_path, content));
+                        }
+                    }
+                });
+            }
+
+            drop(tx); // Закрываем отправителя, чтобы rx завершился
+
+            // Индексируем результаты в основном потоке
+            for (file_path, content) in rx {
                 if stop.load(Ordering::Relaxed) {
                     break;
                 }
-                if let Ok(content) = std::fs::read_to_string(file_path) {
-                    for (li, line) in content.lines().enumerate() {
-                        if !line.trim().is_empty() {
-                            let _ = writer.add_document(doc!(
-                                idx.content_field => line.to_string(),
-                                idx.path_field => file_path.to_string_lossy().to_string(),
-                                idx.line_field => li as u64,
-                            ));
-                        }
+                for (li, line) in content.lines().enumerate() {
+                    if !line.trim().is_empty() {
+                        let _ = writer.add_document(doc!(
+                            idx.content_field => line.to_string(),
+                            idx.path_field => file_path.to_string_lossy().to_string(),
+                            idx.line_field => li as u64,
+                        ));
                     }
-                    progress.lock().unwrap().done += 1;
                 }
+                progress.lock().unwrap().done += 1;
             }
             let committed = writer.commit();
             let mut p = progress.lock().unwrap();
@@ -485,7 +529,6 @@ impl eframe::App for FileSearcherApp {
                 ui.separator();
                 ui.heading("Поиск");
 
-                // Строка поиска с кнопкой истории
                 ui.horizontal(|ui| {
                     let response = ui.add_sized(
                         [250.0, 20.0],
@@ -504,7 +547,6 @@ impl eframe::App for FileSearcherApp {
                     }
                 });
 
-                // Выпадающий список истории
                 if self.show_history && !self.search_history.is_empty() {
                     egui::Frame::popup(&ctx.style()).show(ui, |ui| {
                         ui.set_max_width(280.0);
@@ -521,7 +563,6 @@ impl eframe::App for FileSearcherApp {
                         if ui.button("Очистить историю").clicked() {
                             clear_clicked = true;
                         }
-
                         if let Some(q) = clicked_hist {
                             self.query = q;
                             self.show_history = false;
@@ -572,43 +613,109 @@ impl eframe::App for FileSearcherApp {
                 });
                 ui.separator();
 
-                let scroll_area = egui::ScrollArea::vertical().auto_shrink(false);
-                scroll_area.show(ui, |ui| {
-                    let mut first_match_y = None;
-                    for (i, line) in self.file_content.lines().enumerate() {
-                        let is_match = self.matched_lines.contains(&(i as u64));
-                        if is_match {
-                            // Яркая подсветка найденных строк
-                            ui.add_space(4.0);
-                            ui.colored_label(
-                                egui::Color32::from_rgb(255, 200, 0),
-                                egui::RichText::new(format!("{:>4}: {}", i + 1, line))
-                                    .strong()
-                                    .size(14.0),
-                            );
-                            ui.add_space(4.0);
-                            if first_match_y.is_none() {
-                                first_match_y = Some(ui.cursor().min.y);
-                            }
-                        } else {
-                            ui.label(format!("{:>4}: {}", i + 1, line));
-                        }
-                    }
+                // Извлекаем слова из запроса для точечной подсветки
+                let highlight_words: Vec<String> = self
+                    .query
+                    .trim_matches('"')
+                    .split_whitespace()
+                    .map(|s| s.to_lowercase())
+                    .collect();
 
-                    // Автопрокрутка к первому совпадению
-                    if self.scroll_to_first_match {
-                        if let Some(y) = first_match_y {
-                            ui.scroll_to_rect(
-                                egui::Rect::from_min_max(
-                                    egui::pos2(0.0, y - 100.0),
-                                    egui::pos2(ui.available_width(), y + 50.0),
-                                ),
-                                None,
-                            );
+                egui::ScrollArea::vertical()
+                    .auto_shrink(false)
+                    .show(ui, |ui| {
+                        let mut first_match_y = None;
+                        for (i, line) in self.file_content.lines().enumerate() {
+                            let is_match = self.matched_lines.contains(&(i as u64));
+
+                            if is_match && !highlight_words.is_empty() {
+                                let y_top = ui.cursor().min.y;
+                                ui.add_space(4.0);
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        egui::RichText::new(format!("{:>4}: ", i + 1))
+                                            .color(egui::Color32::from_rgb(150, 150, 150)),
+                                    );
+
+                                    let line_lower = line.to_lowercase();
+                                    let mut matches: Vec<(usize, usize)> = Vec::new();
+                                    for word in &highlight_words {
+                                        let mut start = 0;
+                                        while let Some(pos) =
+                                            line_lower[start..].find(word.as_str())
+                                        {
+                                            let abs_pos = start + pos;
+                                            let left_ok = abs_pos == 0
+                                                || !line[..abs_pos]
+                                                    .chars()
+                                                    .next_back()
+                                                    .map_or(false, |c| c.is_alphabetic());
+                                            let right_pos = abs_pos + word.len();
+                                            let right_ok = right_pos >= line.len()
+                                                || !line[right_pos..]
+                                                    .chars()
+                                                    .next()
+                                                    .map_or(false, |c| c.is_alphabetic());
+                                            if left_ok && right_ok {
+                                                matches.push((abs_pos, right_pos));
+                                            }
+                                            start = right_pos;
+                                        }
+                                    }
+                                    matches.sort_by_key(|m| m.0);
+                                    let mut filtered: Vec<(usize, usize)> = Vec::new();
+                                    let mut last_end = 0;
+                                    for (s, e) in matches {
+                                        if s >= last_end {
+                                            filtered.push((s, e));
+                                            last_end = e;
+                                        }
+                                    }
+
+                                    let mut cursor = 0;
+                                    for (s, e) in &filtered {
+                                        if *s > cursor {
+                                            ui.label(&line[cursor..*s]);
+                                        }
+                                        ui.colored_label(
+                                            egui::Color32::BLACK,
+                                            egui::RichText::new(&line[*s..*e])
+                                                .strong()
+                                                .size(14.0)
+                                                .background_color(egui::Color32::from_rgb(
+                                                    255, 255, 150,
+                                                )),
+                                        );
+                                        cursor = *e;
+                                    }
+                                    if cursor < line.len() {
+                                        ui.label(&line[cursor..]);
+                                    }
+                                });
+                                ui.add_space(4.0);
+
+                                if first_match_y.is_none() {
+                                    first_match_y = Some(y_top);
+                                }
+                            } else {
+                                ui.label(format!("{:>4}: {}", i + 1, line));
+                            }
                         }
-                        self.scroll_to_first_match = false;
-                    }
-                });
+
+                        // Автопрокрутка к первому совпадению — внутри closure работает
+                        if self.scroll_to_first_match {
+                            if let Some(y) = first_match_y {
+                                ui.scroll_to_rect(
+                                    egui::Rect::from_min_max(
+                                        egui::pos2(0.0, y - 100.0),
+                                        egui::pos2(ui.available_width(), y + 50.0),
+                                    ),
+                                    None,
+                                );
+                            }
+                            self.scroll_to_first_match = false;
+                        }
+                    });
             } else {
                 ui.centered_and_justified(|ui| {
                     ui.label("Выберите файл из результатов поиска");
