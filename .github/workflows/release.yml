@@ -61,3 +61,51 @@ jobs:
       with:
         files: filesearcher-linux-x64
         generate_release_notes: true
+
+  build-macos:
+    name: Build macOS (.app bundle)
+    runs-on: macos-latest
+    steps:
+    - uses: actions/checkout@v4
+    - uses: dtolnay/rust-toolchain@stable
+    - uses: actions/cache@v4
+      with:
+        path: |
+          ~/.cargo/bin/
+          ~/.cargo/registry/index/
+          ~/.cargo/registry/cache/
+          ~/.cargo/git/db/
+          target/
+        key: macos-cargo-${{ hashFiles('**/Cargo.lock') }}
+    - name: Build macOS binary
+      run: cargo build --release
+    - name: Package into FileSearcher.app and ZIP
+      run: |
+        mkdir -p FileSearcher.app/Contents/MacOS
+        cp target/release/filesearcher FileSearcher.app/Contents/MacOS/filesearcher
+        chmod +x FileSearcher.app/Contents/MacOS/filesearcher
+        cat << 'EOF' > FileSearcher.app/Contents/Info.plist
+        <?xml version="1.0" encoding="UTF-8"?>
+        <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://apple.com">
+        <plist version="1.0">
+        <dict>
+          <key>CFBundleExecutable</key>
+          <string>filesearcher</string>
+          <key>CFBundleIdentifier</key>
+          <string>com.seaman75.filesearcher</string>
+          <key>CFBundleName</key>
+          <string>FileSearcher</string>
+          <key>CFBundlePackageType</key>
+          <string>APPL</string>
+          <key>CFBundleShortVersionString</key>
+          <string>0.2.0</string>
+          <key>NSHighResolutionCapable</key>
+          <true/>
+        </dict>
+        </plist>
+        EOF
+        zip -r FileSearcher-macos-arm64.zip FileSearcher.app
+    - uses: softprops/action-gh-release@v2
+      with:
+        files: FileSearcher-macos-arm64.zip
+        generate_release_notes: true
