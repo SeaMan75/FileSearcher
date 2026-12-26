@@ -1,8 +1,9 @@
 use eframe::egui;
+use rayon::prelude::*;
 use rfd::FileDialog;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use tantivy::collector::TopDocs;
@@ -22,26 +23,25 @@ enum Phase {
 
 #[derive(Default)]
 struct IndexProgress {
-    total: usize,
-    done: usize,
-    phase: Option<Phase>,
-    finished: bool,
-    error: Option<String>,
+    total: AtomicUsize,
+    done: AtomicUsize,
+    phase: Mutex<Option<Phase>>,
+    finished: AtomicBool,
+    error: Mutex<Option<String>>,
 }
 
 struct SearchIndex {
     index: Index,
     content_field: Field,
     path_field: Field,
-    line_field: Field,
 }
 
 impl SearchIndex {
     fn new(index_path: &PathBuf) -> tantivy::Result<Self> {
         let mut sb = Schema::builder();
-        let content_field = sb.add_text_field("content", TEXT | STORED);
+        // Не храним сам текст в индексе (без STORED) — читаем его с диска только для найденных файлов
+        let content_field = sb.add_text_field("content", TEXT);
         let path_field = sb.add_text_field("path", STRING | STORED);
-        let line_field = sb.add_u64_field("line", STORED);
         let schema = sb.build();
 
         std::fs::create_dir_all(index_path)
@@ -52,7 +52,6 @@ impl SearchIndex {
             index,
             content_field,
             path_field,
-            line_field,
         })
     }
 
@@ -63,7 +62,6 @@ impl SearchIndex {
             index,
             content_field: schema.get_field("content").unwrap(),
             path_field: schema.get_field("path").unwrap(),
-            line_field: schema.get_field("line").unwrap(),
         })
     }
 
@@ -72,29 +70,82 @@ impl SearchIndex {
         let searcher = reader.searcher();
         let qp = QueryParser::for_index(&self.index, vec![self.content_field]);
         let query = qp.parse_query(q)?;
-        let top = searcher.search(&query, &TopDocs::with_limit(1000))?;
+        let top = searcher.search(&query, &TopDocs::with_limit(500))?;
 
-        let mut res: BTreeMap<String, Vec<(u64, String)>> = BTreeMap::new();
+        let words: Vec<String> = q
+            .trim_matches('"')
+            .split_whitespace()
+            .filter(|w| !matches!(*w, "AND" | "OR" | "NOT"))
+            .map(|s| {
+                s.trim_matches(|c: char| !c.is_alphanumeric())
+                    .to_lowercase()
+            })
+            .filter(|s| !s.is_empty())
+            .collect();
+
+        let mut paths = Vec::with_capacity(top.len());
         for (_s, addr) in top {
             let d: TantivyDocument = searcher.doc(addr)?;
-            let path = d
-                .get_first(self.path_field)
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-            let ln = d
-                .get_first(self.line_field)
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0);
-            let txt = d
-                .get_first(self.content_field)
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-            res.entry(path).or_default().push((ln, txt));
+            if let Some(p) = d.get_first(self.path_field).and_then(|v| v.as_str()) {
+                paths.push(p.to_string());
+            }
+        }
+
+        // Параллельно извлекаем совпавшие строки только из найденных файлов
+        let matched_files: Vec<(String, Vec<(u64, String)>)> = paths
+            .into_par_iter()
+            .filter_map(|path| {
+                let content = std::fs::read_to_string(&path).ok()?;
+                let mut lines = Vec::new();
+                for (li, line) in content.lines().enumerate() {
+                    if !find_word_matches(line, &words).is_empty() {
+                        lines.push((li as u64, line.to_string()));
+                    }
+                }
+                if lines.is_empty() {
+                    // Fallback, если tantivy нашел слово через стемминг/морфологию
+                    lines.push((0, "(совпадение в файле)".to_string()));
+                }
+                Some((path, lines))
+            })
+            .collect();
+
+        let mut res = BTreeMap::new();
+        for (path, lines) in matched_files {
+            res.insert(path, lines);
         }
         Ok(res)
     }
+}
+
+/// Безопасный поиск слов в строке с учетом границ символов Юникода
+fn find_word_matches(line: &str, words: &[String]) -> Vec<(usize, usize)> {
+    if words.is_empty() {
+        return Vec::new();
+    }
+    let mut matches = Vec::new();
+    let mut word_start: Option<usize> = None;
+
+    for (idx, ch) in line.char_indices() {
+        if ch.is_alphanumeric() {
+            if word_start.is_none() {
+                word_start = Some(idx);
+            }
+        } else if let Some(start) = word_start {
+            let token = line[start..idx].to_lowercase();
+            if words.iter().any(|w| token.contains(w)) {
+                matches.push((start, idx));
+            }
+            word_start = None;
+        }
+    }
+    if let Some(start) = word_start {
+        let token = line[start..].to_lowercase();
+        if words.iter().any(|w| token.contains(w)) {
+            matches.push((start, line.len()));
+        }
+    }
+    matches
 }
 
 fn collect_files(
@@ -103,7 +154,7 @@ fn collect_files(
     depth: usize,
     stop: &AtomicBool,
     out: &mut Vec<PathBuf>,
-    progress: &Arc<Mutex<IndexProgress>>,
+    progress: &IndexProgress,
 ) {
     if stop.load(Ordering::Relaxed) || depth > MAX_DEPTH {
         return;
@@ -135,7 +186,7 @@ fn collect_files(
             if ok {
                 out.push(path);
                 if out.len() % 256 == 0 {
-                    progress.lock().unwrap().total = out.len();
+                    progress.total.store(out.len(), Ordering::Relaxed);
                 }
             }
         }
@@ -153,7 +204,7 @@ struct FileSearcherApp {
     matched_lines: Vec<u64>,
     status: String,
     is_indexing: bool,
-    progress: Arc<Mutex<IndexProgress>>,
+    progress: Arc<IndexProgress>,
     stop: Arc<AtomicBool>,
     cancel_confirm: bool,
     search_history: Vec<String>,
@@ -174,12 +225,12 @@ impl Default for FileSearcherApp {
             matched_lines: Vec::new(),
             status: "Готов к работе".to_string(),
             is_indexing: false,
-            progress: Arc::new(Mutex::new(IndexProgress::default())),
+            progress: Arc::new(IndexProgress::default()),
             stop: Arc::new(AtomicBool::new(false)),
             cancel_confirm: false,
             search_history: Vec::new(),
             show_history: false,
-            target_scroll_line: None, // <-- замените scroll_to_first_match: false на это
+            target_scroll_line: None,
         };
 
         if let Ok(data) = std::fs::read_to_string(CONFIG_FILE) {
@@ -256,15 +307,14 @@ impl FileSearcherApp {
         self.save_config();
         let folders = self.folders.clone();
         let index_path = PathBuf::from(&self.index_path);
-        let progress = self.progress.clone();
+
+        let progress = Arc::new(IndexProgress::default());
+        *progress.phase.lock().unwrap() = Some(Phase::Collecting);
+        self.progress = progress.clone();
+
         let stop = Arc::new(AtomicBool::new(false));
         self.stop = stop.clone();
-        {
-            *progress.lock().unwrap() = IndexProgress {
-                phase: Some(Phase::Collecting),
-                ..Default::default()
-            };
-        }
+
         self.is_indexing = true;
         self.cancel_confirm = false;
         self.status = "Собираю список файлов…".to_string();
@@ -275,64 +325,56 @@ impl FileSearcherApp {
             let idx = match SearchIndex::new(&index_path) {
                 Ok(i) => i,
                 Err(e) => {
-                    let mut p = progress.lock().unwrap();
-                    p.finished = true;
-                    p.error = Some(e.to_string());
+                    *progress.error.lock().unwrap() = Some(e.to_string());
+                    progress.finished.store(true, Ordering::Release);
                     return;
                 }
             };
-
             let mut files: Vec<PathBuf> = Vec::new();
+
             for f in &folders {
                 if stop.load(Ordering::Relaxed) {
                     break;
                 }
                 collect_files(f, &extensions, 0, &stop, &mut files, &progress);
             }
-            progress.lock().unwrap().total = files.len();
+            progress.total.store(files.len(), Ordering::Relaxed);
             if stop.load(Ordering::Relaxed) {
-                let mut p = progress.lock().unwrap();
-                p.finished = true;
+                progress.finished.store(true, Ordering::Release);
                 return;
             }
-
-            progress.lock().unwrap().phase = Some(Phase::Indexing);
-            let mut writer = match idx.index.writer(50_000_000) {
+            *progress.phase.lock().unwrap() = Some(Phase::Indexing);
+            // Выделяем 150 МБ под буфер записи для минимизации сбросов на диск
+            let mut writer = match idx.index.writer(150_000_000) {
                 Ok(w) => w,
                 Err(e) => {
-                    let mut p = progress.lock().unwrap();
-                    p.finished = true;
-                    p.error = Some(e.to_string());
+                    *progress.error.lock().unwrap() = Some(e.to_string());
+                    progress.finished.store(true, Ordering::Release);
                     return;
                 }
             };
-            let _ = writer.delete_all_documents();
-            for file_path in &files {
+            // Многопоточное чтение и индексация через rayon
+            files.par_iter().for_each(|file_path| {
                 if stop.load(Ordering::Relaxed) {
-                    break;
+                    return;
                 }
                 if let Ok(content) = std::fs::read_to_string(file_path) {
-                    for (li, line) in content.lines().enumerate() {
-                        if !line.trim().is_empty() {
-                            let _ = writer.add_document(doc!(
-                                idx.content_field => line.to_string(),
-                                idx.path_field => file_path.to_string_lossy().to_string(),
-                                idx.line_field => li as u64,
-                            ));
-                        }
+                    if !content.trim().is_empty() {
+                        let _ = writer.add_document(doc!(
+                        idx.content_field => content,
+                        idx.path_field => file_path.to_string_lossy().to_string(),
+                        ));
                     }
-                    progress.lock().unwrap().done += 1;
                 }
-            }
+                progress.done.fetch_add(1, Ordering::Relaxed);
+            });
             let committed = writer.commit();
-            let mut p = progress.lock().unwrap();
-            p.finished = true;
             if let Err(e) = committed {
-                p.error = Some(e.to_string());
+                *progress.error.lock().unwrap() = Some(e.to_string());
             }
+            progress.finished.store(true, Ordering::Release);
         });
     }
-
     fn run_search(&mut self) {
         self.save_config();
         let index_path = PathBuf::from(&self.index_path);
@@ -352,7 +394,6 @@ impl FileSearcherApp {
             Err(e) => self.status = format!("Ошибка поиска: {}", e),
         }
     }
-
     fn load_file_preview(&mut self, path: &str, matched: &[(u64, String)], target_line: u64) {
         self.selected_file = Some(path.to_string());
         if let Ok(c) = std::fs::read_to_string(path) {
@@ -366,20 +407,18 @@ impl FileSearcherApp {
         }
     }
 }
-
 impl eframe::App for FileSearcherApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         if self.cancel_confirm && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             self.cancel_confirm = false;
         }
-
         if self.is_indexing {
-            let (done, total, phase, finished, err) = {
-                let p = self.progress.lock().unwrap();
-                (p.done, p.total, p.phase, p.finished, p.error.clone())
-            };
+            let done = self.progress.done.load(Ordering::Relaxed);
+            let total = self.progress.total.load(Ordering::Relaxed);
+            let phase = *self.progress.phase.lock().unwrap();
+            let finished = self.progress.finished.load(Ordering::Acquire);
+            let err = self.progress.error.lock().unwrap().clone();
             let stopped = self.stop.load(Ordering::Relaxed);
-
             egui::TopBottomPanel::top("index_bar").show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     match phase {
@@ -419,7 +458,6 @@ impl eframe::App for FileSearcherApp {
                     });
                 });
             });
-
             if finished {
                 self.is_indexing = false;
                 self.status = match err {
@@ -431,14 +469,12 @@ impl eframe::App for FileSearcherApp {
                 ctx.request_repaint();
             }
         }
-
         egui::SidePanel::left("left_panel")
             .default_width(380.0)
             .show(ctx, |ui| {
                 ui.heading("FileSearcher");
                 ui.separator();
                 ui.heading("Настройки");
-
                 ui.label("Папки для индексации:");
                 for folder in self.folders.clone() {
                     ui.horizontal(|ui| {
@@ -461,15 +497,12 @@ impl eframe::App for FileSearcherApp {
                         }
                     }
                 }
-
                 ui.add_space(8.0);
                 ui.label("Расширения (через запятую, пусто = все):");
                 ui.text_edit_singleline(&mut self.extensions);
-
                 ui.add_space(8.0);
                 ui.label("Путь к индексу:");
                 ui.text_edit_singleline(&mut self.index_path);
-
                 ui.add_space(8.0);
                 let can_index = !self.is_indexing && !self.folders.is_empty();
                 if ui
@@ -478,10 +511,8 @@ impl eframe::App for FileSearcherApp {
                 {
                     self.run_indexing();
                 }
-
                 ui.separator();
                 ui.heading("Поиск");
-
                 ui.horizontal(|ui| {
                     let response = ui.add_sized(
                         [250.0, 20.0],
@@ -499,7 +530,6 @@ impl eframe::App for FileSearcherApp {
                         self.run_search();
                     }
                 });
-
                 if self.show_history && !self.search_history.is_empty() {
                     egui::Frame::popup(&ctx.style()).show(ui, |ui| {
                         ui.set_max_width(280.0);
@@ -530,12 +560,10 @@ impl eframe::App for FileSearcherApp {
                         }
                     });
                 }
-
                 ui.add_space(8.0);
                 ui.label(&self.status);
                 ui.separator();
                 ui.label(format!("Найдено файлов: {}", self.results.len()));
-
                 let mut clicked: Option<(String, Vec<(u64, String)>, u64)> = None;
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     for (path, lines) in &self.results {
@@ -563,7 +591,6 @@ impl eframe::App for FileSearcherApp {
                     self.load_file_preview(&path, &lines, target_ln);
                 }
             });
-
         egui::CentralPanel::default().show(ctx, |ui| {
             if let Some(ref path) = self.selected_file {
                 ui.horizontal(|ui| {
@@ -571,14 +598,17 @@ impl eframe::App for FileSearcherApp {
                     ui.label(path.as_str());
                 });
                 ui.separator();
-
                 let highlight_words: Vec<String> = self
                     .query
                     .trim_matches('"')
                     .split_whitespace()
-                    .map(|s| s.to_lowercase())
+                    .filter(|w| !matches!(*w, "AND" | "OR" | "NOT"))
+                    .map(|s| {
+                        s.trim_matches(|c: char| !c.is_alphanumeric())
+                            .to_lowercase()
+                    })
+                    .filter(|s| !s.is_empty())
                     .collect();
-
                 egui::ScrollArea::vertical()
                     .auto_shrink(false)
                     .show(ui, |ui| {
@@ -587,11 +617,9 @@ impl eframe::App for FileSearcherApp {
                             let line_num = i as u64;
                             let is_match = self.matched_lines.contains(&line_num);
                             let y_top = ui.cursor().min.y;
-
                             if self.target_scroll_line == Some(line_num) {
                                 target_y = Some(y_top);
                             }
-
                             if is_match && !highlight_words.is_empty() {
                                 ui.add_space(4.0);
                                 ui.horizontal(|ui| {
@@ -599,40 +627,7 @@ impl eframe::App for FileSearcherApp {
                                         egui::RichText::new(format!("{:>4}: ", i + 1))
                                             .color(egui::Color32::from_rgb(150, 150, 150)),
                                     );
-                                    let line_lower = line.to_lowercase();
-                                    let mut matches: Vec<(usize, usize)> = Vec::new();
-                                    for word in &highlight_words {
-                                        let mut start = 0;
-                                        while let Some(pos) =
-                                            line_lower[start..].find(word.as_str())
-                                        {
-                                            let abs_pos = start + pos;
-                                            let left_ok = abs_pos == 0
-                                                || !line[..abs_pos]
-                                                    .chars()
-                                                    .next_back()
-                                                    .map_or(false, |c| c.is_alphabetic());
-                                            let right_pos = abs_pos + word.len();
-                                            let right_ok = right_pos >= line.len()
-                                                || !line[right_pos..]
-                                                    .chars()
-                                                    .next()
-                                                    .map_or(false, |c| c.is_alphabetic());
-                                            if left_ok && right_ok {
-                                                matches.push((abs_pos, right_pos));
-                                            }
-                                            start = right_pos;
-                                        }
-                                    }
-                                    matches.sort_by_key(|m| m.0);
-                                    let mut filtered: Vec<(usize, usize)> = Vec::new();
-                                    let mut last_end = 0;
-                                    for (s, e) in matches {
-                                        if s >= last_end {
-                                            filtered.push((s, e));
-                                            last_end = e;
-                                        }
-                                    }
+                                    let filtered = find_word_matches(line, &highlight_words);
                                     let mut cursor = 0;
                                     for (s, e) in &filtered {
                                         if *s > cursor {
@@ -677,7 +672,6 @@ impl eframe::App for FileSearcherApp {
         });
     }
 }
-
 fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
