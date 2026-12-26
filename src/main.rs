@@ -71,18 +71,6 @@ impl SearchIndex {
         let qp = QueryParser::for_index(&self.index, vec![self.content_field]);
         let query = qp.parse_query(q)?;
         let top = searcher.search(&query, &TopDocs::with_limit(500))?;
-
-        let words: Vec<String> = q
-            .trim_matches('"')
-            .split_whitespace()
-            .filter(|w| !matches!(*w, "AND" | "OR" | "NOT"))
-            .map(|s| {
-                s.trim_matches(|c: char| !c.is_alphanumeric())
-                    .to_lowercase()
-            })
-            .filter(|s| !s.is_empty())
-            .collect();
-
         let mut paths = Vec::with_capacity(top.len());
         for (_s, addr) in top {
             let d: TantivyDocument = searcher.doc(addr)?;
@@ -98,7 +86,7 @@ impl SearchIndex {
                 let content = std::fs::read_to_string(&path).ok()?;
                 let mut lines = Vec::new();
                 for (li, line) in content.lines().enumerate() {
-                    if !find_word_matches(line, &words).is_empty() {
+                    if !find_matches(line, q).is_empty() {
                         lines.push((li as u64, line.to_string()));
                     }
                 }
@@ -119,10 +107,36 @@ impl SearchIndex {
 }
 
 /// Безопасный поиск слов в строке с учетом границ символов Юникода
-fn find_word_matches(line: &str, words: &[String]) -> Vec<(usize, usize)> {
+fn find_matches(line: &str, raw_query: &str) -> Vec<(usize, usize)> {
+    let q = raw_query.trim();
+    if q.is_empty() {
+        return Vec::new();
+    }
+
+    // Если запрос в кавычках — ищем точную фразу целиком
+    if q.starts_with('"') && q.ends_with('"') && q.len() >= 2 {
+        let phrase = q[1..q.len() - 1].to_lowercase();
+        if phrase.is_empty() {
+            return Vec::new();
+        }
+        return find_exact_phrase(line, &phrase);
+    }
+
+    // Иначе ищем отдельные слова (игнорируя 1-буквенные предлоги и операторы)
+    let words: Vec<String> = q
+        .split_whitespace()
+        .filter(|w| !matches!(*w, "AND" | "OR" | "NOT"))
+        .map(|s| {
+            s.trim_matches(|c: char| !c.is_alphanumeric())
+                .to_lowercase()
+        })
+        .filter(|s| s.chars().count() > 1)
+        .collect();
+
     if words.is_empty() {
         return Vec::new();
     }
+
     let mut matches = Vec::new();
     let mut word_start: Option<usize> = None;
 
@@ -143,6 +157,41 @@ fn find_word_matches(line: &str, words: &[String]) -> Vec<(usize, usize)> {
         let token = line[start..].to_lowercase();
         if words.iter().any(|w| token.contains(w)) {
             matches.push((start, line.len()));
+        }
+    }
+    matches
+}
+
+fn find_exact_phrase(line: &str, phrase_lower: &str) -> Vec<(usize, usize)> {
+    // Безопасный поиск фразы по символам (без сдвига байтов на Юникоде)
+    let line_chars: Vec<(usize, char)> = line.char_indices().collect();
+    let phrase_chars: Vec<char> = phrase_lower.chars().collect();
+    if phrase_chars.is_empty() || line_chars.len() < phrase_chars.len() {
+        return Vec::new();
+    }
+
+    let mut matches = Vec::new();
+    let mut i = 0;
+    while i + phrase_chars.len() <= line_chars.len() {
+        let mut ok = true;
+        for j in 0..phrase_chars.len() {
+            let c_lower: Vec<char> = line_chars[i + j].1.to_lowercase().collect();
+            if c_lower.len() != 1 || c_lower[0] != phrase_chars[j] {
+                ok = false;
+                break;
+            }
+        }
+        if ok {
+            let start_byte = line_chars[i].0;
+            let end_byte = if i + phrase_chars.len() < line_chars.len() {
+                line_chars[i + phrase_chars.len()].0
+            } else {
+                line.len()
+            };
+            matches.push((start_byte, end_byte));
+            i += phrase_chars.len();
+        } else {
+            i += 1;
         }
     }
     matches
@@ -591,97 +640,94 @@ impl eframe::App for FileSearcherApp {
                     self.load_file_preview(&path, &lines, target_ln);
                 }
             });
-        egui::CentralPanel::default().show(ctx, |ui| {
-            if let Some(ref path) = self.selected_file {
-                ui.horizontal(|ui| {
-                    ui.label("Файл:");
-                    ui.label(path.as_str());
-                });
-                ui.separator();
-                let highlight_words: Vec<String> = self
-                    .query
-                    .trim_matches('"')
-                    .split_whitespace()
-                    .filter(|w| !matches!(*w, "AND" | "OR" | "NOT"))
-                    .map(|s| {
-                        s.trim_matches(|c: char| !c.is_alphanumeric())
-                            .to_lowercase()
-                    })
-                    .filter(|s| !s.is_empty())
-                    .collect();
-                egui::ScrollArea::vertical()
-                    .auto_shrink(false)
-                    .show(ui, |ui| {
-                        let mut target_y = None;
-                        for (i, line) in self.file_content.lines().enumerate() {
-                            let line_num = i as u64;
-                            let is_match = self.matched_lines.contains(&line_num);
-                            let y_top = ui.cursor().min.y;
-                            if self.target_scroll_line == Some(line_num) {
-                                target_y = Some(y_top);
-                            }
-                            if is_match && !highlight_words.is_empty() {
-                                ui.add_space(4.0);
-                                ui.horizontal(|ui| {
-                                    ui.label(
-                                        egui::RichText::new(format!("{:>4}: ", i + 1))
-                                            .color(egui::Color32::from_rgb(150, 150, 150)),
-                                    );
-                                    let filtered = find_word_matches(line, &highlight_words);
-                                    let mut cursor = 0;
-                                    for (s, e) in &filtered {
-                                        if *s > cursor {
-                                            ui.label(&line[cursor..*s]);
-                                        }
-                                        ui.colored_label(
-                                            egui::Color32::BLACK,
-                                            egui::RichText::new(&line[*s..*e])
-                                                .strong()
-                                                .size(14.0)
-                                                .background_color(egui::Color32::from_rgb(
-                                                    255, 255, 150,
-                                                )),
-                                        );
-                                        cursor = *e;
-                                    }
-                                    if cursor < line.len() {
-                                        ui.label(&line[cursor..]);
-                                    }
-                                });
-                                ui.add_space(4.0);
-                            } else {
-                                ui.label(format!("{:>4}: {}", i + 1, line));
-                            }
-                        }
-                        if let Some(y) = target_y {
-                            ui.scroll_to_rect(
-                                egui::Rect::from_min_max(
-                                    egui::pos2(0.0, y),
-                                    egui::pos2(ui.available_width(), y + 20.0),
-                                ),
-                                Some(egui::Align::Center),
-                            );
-                            self.target_scroll_line = None;
-                        }
+            egui::CentralPanel::default().show(ctx, |ui| {
+                if let Some(ref path) = self.selected_file {
+                    ui.horizontal(|ui| {
+                        ui.label("Файл:");
+                        ui.label(path.as_str());
                     });
-            } else {
-                ui.centered_and_justified(|ui| {
-                    ui.label("Выберите файл из результатов поиска");
-                });
-            }
-        });
+                    ui.separator();
+    
+                    egui::ScrollArea::vertical()
+                        .auto_shrink(false)
+                        .show(ui, |ui| {
+                            let mut target_y = None;
+                            for (i, line) in self.file_content.lines().enumerate() {
+                                let line_num = i as u64;
+                                let is_match = self.matched_lines.contains(&line_num);
+                                let y_top = ui.cursor().min.y;
+                                if self.target_scroll_line == Some(line_num) {
+                                    target_y = Some(y_top);
+                                }
+                                let filtered = if is_match {
+                                    find_matches(line, &self.query)
+                                } else {
+                                    Vec::new()
+                                };
+                                if !filtered.is_empty() {
+                                    ui.add_space(4.0);
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            egui::RichText::new(format!("{:>4}: ", i + 1))
+                                                .color(egui::Color32::from_rgb(150, 150, 150)),
+                                        );
+                                        let mut cursor = 0;
+                                        for (s, e) in &filtered {
+                                            if *s > cursor {
+                                                ui.label(&line[cursor..*s]);
+                                            }
+                                            ui.colored_label(
+                                                egui::Color32::BLACK,
+                                                egui::RichText::new(&line[*s..*e])
+                                                    .strong()
+                                                    .size(14.0)
+                                                    .background_color(egui::Color32::from_rgb(
+                                                        255, 255, 150,
+                                                    )),
+                                            );
+                                            cursor = *e;
+                                        }
+                                        if cursor < line.len() {
+                                            ui.label(&line[cursor..]);
+                                        }
+                                    });
+                                    ui.add_space(4.0);
+                                } else {
+                                    ui.label(format!("{:>4}: {}", i + 1, line));
+                                }
+                            }
+    
+                            if let Some(y) = target_y {
+                                ui.scroll_to_rect(
+                                    egui::Rect::from_min_max(
+                                        egui::pos2(0.0, y),
+                                        egui::pos2(ui.available_width(), y + 20.0),
+                                    ),
+                                    Some(egui::Align::Center),
+                                );
+                                self.target_scroll_line = None;
+                            }
+                        });
+                } else {
+                    ui.centered_and_justified(|ui| {
+                        ui.label("Выберите файл из результатов поиска");
+                    });
+                }
+            });
+        }
     }
-}
-fn main() -> eframe::Result {
-    let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1400.0, 900.0])
-            .with_title("FileSearcher"),
-        ..Default::default()
-    };
-    eframe::run_native(
-        "FileSearcher",
-        options,
-        Box::new(|_cc| Ok(Box::new(FileSearcherApp::default()))),
-    )
-}
+    
+    fn main() -> eframe::Result {
+        let options = eframe::NativeOptions {
+            viewport: egui::ViewportBuilder::default()
+                .with_inner_size([1400.0, 900.0])
+                .with_title("FileSearcher"),
+            ..Default::default()
+        };
+        eframe::run_native(
+            "FileSearcher",
+            options,
+            Box::new(|_cc| Ok(Box::new(FileSearcherApp::default()))),
+        )
+    }
+    
