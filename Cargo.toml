@@ -1,6 +1,6 @@
 [package]
 name = "filesearcher"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 
 [dependencies]
@@ -9,3 +9,15 @@ eframe = "0.29"
 rfd = "0.14"
 rayon = "1.10"
 regex = "1.11"
+
+# Архивы (ZIP, 7z, TAR/GZ, RAR)
+zip = { version = "=2.2.3", default-features = false, features = ["deflate"] }
+sevenz-rust = "0.6"
+tar = "0.4"
+flate2 = "1.0"
+unrar = "0.5"
+
+# Документы (Word, Excel, PDF)
+quick-xml = "0.37"
+calamine = "0.26"
+pdf-extract = "0.7"

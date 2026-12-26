@@ -1,20 +1,26 @@
+mod archive_parser;
+mod office_parser;
+mod pdf_parser;
+
 use eframe::egui;
 use rayon::prelude::*;
 use regex::{Regex, RegexBuilder};
 use rfd::FileDialog;
-use std::collections::{BTreeMap, HashSet};
-use std::path::PathBuf;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::io::Read;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use tantivy::collector::DocSetCollector;
-// use tantivy::collector::TopDocs;
 use tantivy::query::QueryParser;
 use tantivy::schema::*;
 use tantivy::{Index, TantivyDocument, doc};
 
 const MAX_DEPTH: usize = 30;
-const CONFIG_FILE: &str = "./filesearcher.cfg";
+const BASE_INDEX_DIR: &str = ".search_index";
+const GLOBAL_CFG_FILE: &str = "./filesearcher.cfg";
+const INDEX_META_FILE: &str = "meta.cfg";
 const MAX_HISTORY: usize = 50;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -33,9 +39,75 @@ struct SearchOptions {
 struct IndexProgress {
     total: AtomicUsize,
     done: AtomicUsize,
+    current_name: Mutex<String>,
     phase: Mutex<Option<Phase>>,
     finished: AtomicBool,
     error: Mutex<Option<String>>,
+}
+
+#[derive(Clone)]
+struct IndexProfile {
+    name: String,
+    active: bool,
+    folders: Vec<PathBuf>,
+    extensions: String,
+    skip_binaries: bool,
+}
+
+impl IndexProfile {
+    fn new(name: String) -> Self {
+        Self {
+            name,
+            active: true,
+            folders: Vec::new(),
+            extensions: String::new(),
+            skip_binaries: true,
+        }
+    }
+
+    fn dir_path(&self) -> PathBuf {
+        PathBuf::from(BASE_INDEX_DIR).join(&self.name)
+    }
+
+    fn meta_path(&self) -> PathBuf {
+        self.dir_path().join(INDEX_META_FILE)
+    }
+
+    fn save_meta(&self) {
+        let dir = self.dir_path();
+        let _ = std::fs::create_dir_all(&dir);
+        let mut s = String::new();
+        s.push_str(&self.extensions);
+        s.push('\n');
+        s.push_str(if self.skip_binaries { "1\n" } else { "0\n" });
+        for f in &self.folders {
+            s.push_str(&f.to_string_lossy());
+            s.push('\n');
+        }
+        let _ = std::fs::write(self.meta_path(), s);
+    }
+
+    fn load_from_dir(dir: &Path) -> Option<Self> {
+        let name = dir.file_name()?.to_string_lossy().to_string();
+        let meta_file = dir.join(INDEX_META_FILE);
+        let mut profile = Self::new(name);
+        if let Ok(data) = std::fs::read_to_string(meta_file) {
+            let lines: Vec<&str> = data.lines().collect();
+            if !lines.is_empty() {
+                profile.extensions = lines[0].to_string();
+            }
+            if lines.len() >= 2 {
+                profile.skip_binaries = lines[1].trim() != "0";
+            }
+            for line in lines.iter().skip(2) {
+                let trimmed = line.trim();
+                if !trimmed.is_empty() {
+                    profile.folders.push(PathBuf::from(trimmed));
+                }
+            }
+        }
+        Some(profile)
+    }
 }
 
 struct SearchIndex {
@@ -46,7 +118,7 @@ struct SearchIndex {
 }
 
 impl SearchIndex {
-    fn new(index_path: &PathBuf) -> tantivy::Result<Self> {
+    fn new(index_path: &Path) -> tantivy::Result<Self> {
         let mut sb = Schema::builder();
         let content_field = sb.add_text_field("content", TEXT);
         let path_field = sb.add_text_field("path", STRING | STORED);
@@ -65,7 +137,7 @@ impl SearchIndex {
         })
     }
 
-    fn open(index_path: &PathBuf) -> tantivy::Result<Self> {
+    fn open(index_path: &Path) -> tantivy::Result<Self> {
         let index = Index::open_in_dir(index_path)?;
         let schema = index.schema();
         let mtime_field = schema
@@ -79,7 +151,6 @@ impl SearchIndex {
         })
     }
 
-    /// Загружает карту (путь -> mtime_secs) из существующего индекса для инкрементального обновления
     fn load_indexed_mtimes(&self) -> tantivy::Result<std::collections::HashMap<String, u64>> {
         let reader = self.index.reader()?;
         let searcher = reader.searcher();
@@ -103,12 +174,10 @@ impl SearchIndex {
         Ok(map)
     }
 
-    /// Быстрый поиск всех кандидатов через индекс Tantivy без ограничения в 1000 файлов
     fn search_candidates(&self, q: &str) -> tantivy::Result<Vec<String>> {
         let reader = self.index.reader()?;
         let searcher = reader.searcher();
         let mut qp = QueryParser::for_index(&self.index, vec![self.content_field]);
-        // По умолчанию пробел означает AND (все слова должны быть в файле), если не указано OR
         qp.set_conjunction_by_default();
 
         let query = qp.parse_query(q)?;
@@ -124,7 +193,6 @@ impl SearchIndex {
         Ok(paths)
     }
 
-    /// Получение всех проиндексированных путей (для прямого Regex/Case-sensitive поиска)
     fn all_indexed_paths(&self) -> tantivy::Result<Vec<String>> {
         let reader = self.index.reader()?;
         let searcher = reader.searcher();
@@ -146,7 +214,69 @@ impl SearchIndex {
     }
 }
 
-/// Строит скомпилированный Regex для подсветки и точной фильтрации строк
+fn parse_extensions(raw: &str) -> (Vec<String>, bool) {
+    let items: Vec<String> = raw
+        .split(',')
+        .map(|s| {
+            s.trim()
+                .trim_start_matches('*')
+                .trim_start_matches('.')
+                .to_lowercase()
+        })
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    if items.is_empty() || items.iter().any(|x| x == "*") {
+        (Vec::new(), true)
+    } else {
+        (items, false)
+    }
+}
+
+fn is_likely_binary_file(path: &Path) -> bool {
+    let mut file = match std::fs::File::open(path) {
+        Ok(f) => f,
+        Err(_) => return true,
+    };
+    let mut buf = [0u8; 4096];
+    let n = match file.read(&mut buf) {
+        Ok(0) => return true,
+        Ok(n) => n,
+        Err(_) => return true,
+    };
+    let slice = &buf[..n];
+    if slice.contains(&0) {
+        return true;
+    }
+    let ctrl_count = slice
+        .iter()
+        .filter(|&&b| b < 32 && b != b'\t' && b != b'\n' && b != b'\r')
+        .count();
+    ctrl_count * 10 > n
+}
+
+/// Универсальное чтение текста для поиска строк и предпросмотра (поддерживает архивы, PDF, Office и обычный текст)
+fn load_any_text_by_virtual_path(virtual_path: &str) -> Option<String> {
+    if virtual_path.contains(archive_parser::ARCHIVE_SEP) {
+        return archive_parser::read_single_archive_entry(virtual_path);
+    }
+    let path = Path::new(virtual_path);
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    if pdf_parser::is_pdf_ext(&ext) {
+        return pdf_parser::extract_pdf_from_path(path);
+    }
+    if office_parser::is_office_ext(&ext) {
+        return office_parser::extract_office_from_path(path);
+    }
+    let bytes = std::fs::read(path).ok()?;
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
 fn build_highlight_regex(raw_query: &str, opts: SearchOptions) -> Result<Option<Regex>, String> {
     let q = raw_query.trim();
     if q.is_empty() {
@@ -160,7 +290,6 @@ fn build_highlight_regex(raw_query: &str, opts: SearchOptions) -> Result<Option<
             q.to_string()
         }
     } else if q.starts_with('"') && q.ends_with('"') && q.len() >= 2 {
-        // Точная фраза в кавычках
         let inner = regex::escape(&q[1..q.len() - 1]);
         if inner.is_empty() {
             return Ok(None);
@@ -171,12 +300,11 @@ fn build_highlight_regex(raw_query: &str, opts: SearchOptions) -> Result<Option<
             inner
         }
     } else {
-        // Разбираем слова и операторы (+слово, -исключение, AND, OR, NOT)
         let mut positive_parts = Vec::new();
         let mut skip_next = false;
 
         let tokens: Vec<&str> = q.split_whitespace().collect();
-        for (i, &tok) in tokens.iter().enumerate() {
+        for &tok in &tokens {
             if skip_next {
                 skip_next = false;
                 continue;
@@ -189,14 +317,12 @@ fn build_highlight_regex(raw_query: &str, opts: SearchOptions) -> Result<Option<
                 continue;
             }
             if tok.starts_with('-') {
-                // Исключающие слова (-слово) не подсвечиваем
                 continue;
             }
             let clean = tok.trim_start_matches('+').trim_matches('"');
             if clean.is_empty() {
                 continue;
             }
-            // Поддержка wildcard * и ? в обычном режиме
             let mut escaped = String::new();
             for ch in clean.chars() {
                 match ch {
@@ -210,7 +336,6 @@ fn build_highlight_regex(raw_query: &str, opts: SearchOptions) -> Result<Option<
             } else {
                 positive_parts.push(escaped);
             }
-            let _ = i;
         }
 
         if positive_parts.is_empty() {
@@ -226,7 +351,6 @@ fn build_highlight_regex(raw_query: &str, opts: SearchOptions) -> Result<Option<
         .map_err(|e| format!("Ошибка в регулярном выражении: {}", e))
 }
 
-/// Извлекает список исключаемых слов (-слово или NOT слово)
 fn extract_excluded_words(raw_query: &str, opts: SearchOptions) -> Vec<String> {
     if opts.use_regex {
         return Vec::new();
@@ -276,7 +400,7 @@ fn find_line_spans(line: &str, re: &Option<Regex>) -> Vec<(usize, usize)> {
     }
 }
 
-fn get_file_mtime(path: &std::path::Path) -> u64 {
+fn get_file_mtime(path: &Path) -> u64 {
     std::fs::metadata(path)
         .and_then(|m| m.modified())
         .and_then(|t| {
@@ -287,27 +411,10 @@ fn get_file_mtime(path: &std::path::Path) -> u64 {
         .unwrap_or(0)
 }
 
-fn copy_dir_all(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<usize> {
-    std::fs::create_dir_all(dst)?;
-    let mut count = 0;
-    for entry in std::fs::read_dir(src)? {
-        let entry = entry?;
-        let ty = entry.file_type()?;
-        let target = dst.join(entry.file_name());
-        if ty.is_dir() {
-            count += copy_dir_all(&entry.path(), &target)?;
-        } else {
-            std::fs::copy(entry.path(), &target)?;
-            count += 1;
-        }
-    }
-    Ok(count)
-}
-
-
 fn stream_files(
-    root: &PathBuf,
+    root: &Path,
     exts: &[String],
+    all_files_mode: bool,
     depth: usize,
     stop: &AtomicBool,
     tx: &std::sync::mpsc::SyncSender<PathBuf>,
@@ -330,9 +437,17 @@ fn stream_files(
             Err(_) => continue,
         };
         if ft.is_dir() {
-            stream_files(&path, exts, depth + 1, stop, tx, found_counter);
+            stream_files(
+                &path,
+                exts,
+                all_files_mode,
+                depth + 1,
+                stop,
+                tx,
+                found_counter,
+            );
         } else if ft.is_file() {
-            let ok = if exts.is_empty() {
+            let ok = if all_files_mode || archive_parser::is_archive_path(&path) {
                 true
             } else {
                 path.extension()
@@ -349,7 +464,6 @@ fn stream_files(
         }
     }
 }
-
 
 struct SearchResultData {
     results: BTreeMap<String, Vec<(u64, String)>>,
@@ -373,9 +487,11 @@ enum ResultRow {
 }
 
 struct FileSearcherApp {
-    folders: Vec<PathBuf>,
-    extensions: String,
-    index_path: String,
+    profiles: Vec<IndexProfile>,
+    selected_profile_idx: usize,
+    new_index_name: String,
+    pending_delete_after_merge: Option<(String, Vec<String>)>,
+
     query: String,
     search_opts: SearchOptions,
     compiled_regex: Option<Regex>,
@@ -385,13 +501,16 @@ struct FileSearcherApp {
     file_content: String,
     matched_lines: Vec<u64>,
     status: String,
+
     is_indexing: bool,
     progress: Arc<IndexProgress>,
     stop: Arc<AtomicBool>,
     cancel_confirm: bool,
+
     search_history: Vec<String>,
     show_history: bool,
     target_scroll_line: Option<u64>,
+
     is_searching: bool,
     search_rx: Option<std::sync::mpsc::Receiver<SearchResultData>>,
     expanded_files: HashSet<String>,
@@ -401,10 +520,33 @@ struct FileSearcherApp {
 
 impl Default for FileSearcherApp {
     fn default() -> Self {
+        let mut profiles = Vec::new();
+        let base_dir = PathBuf::from(BASE_INDEX_DIR);
+        let _ = std::fs::create_dir_all(&base_dir);
+
+        if let Ok(entries) = std::fs::read_dir(&base_dir) {
+            for entry in entries.flatten() {
+                if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                    if let Some(prof) = IndexProfile::load_from_dir(&entry.path()) {
+                        profiles.push(prof);
+                    }
+                }
+            }
+        }
+        profiles.sort_by(|a, b| a.name.cmp(&b.name));
+
+        if profiles.is_empty() {
+            let def = IndexProfile::new("default".to_string());
+            def.save_meta();
+            profiles.push(def);
+        }
+
         let mut app = Self {
-            folders: Vec::new(),
-            extensions: String::new(),
-            index_path: "./search_index".to_string(),
+            profiles,
+            selected_profile_idx: 0,
+            new_index_name: String::new(),
+            pending_delete_after_merge: None,
+
             query: String::new(),
             search_opts: SearchOptions::default(),
             compiled_regex: None,
@@ -414,63 +556,98 @@ impl Default for FileSearcherApp {
             file_content: String::new(),
             matched_lines: Vec::new(),
             status: "Готов к работе".to_string(),
-            expanded_files: HashSet::new(),
-            is_searching: false,
-            search_rx: None,
-            cached_rows: Vec::new(),
-            lazy_lines: true,
 
             is_indexing: false,
             progress: Arc::new(IndexProgress::default()),
             stop: Arc::new(AtomicBool::new(false)),
             cancel_confirm: false,
+
             search_history: Vec::new(),
             show_history: false,
             target_scroll_line: None,
+
+            is_searching: false,
+            search_rx: None,
+            expanded_files: HashSet::new(),
+            cached_rows: Vec::new(),
+            lazy_lines: true,
         };
-        if let Ok(data) = std::fs::read_to_string(CONFIG_FILE) {
-            let all_lines: Vec<&str> = data.lines().collect();
+
+        if let Ok(data) = std::fs::read_to_string(GLOBAL_CFG_FILE) {
+            let lines: Vec<&str> = data.lines().collect();
             let mut idx = 0;
-            if idx < all_lines.len() && !all_lines[idx].is_empty() {
-                app.index_path = all_lines[idx].to_string();
-            }
-            idx += 1;
-            if idx < all_lines.len() {
-                app.extensions = all_lines[idx].to_string();
-            }
-            
-            idx += 1;
-            if idx < all_lines.len() && (all_lines[idx] == "0" || all_lines[idx] == "1") {
-                app.lazy_lines = all_lines[idx] == "1";
+            if idx < lines.len() && (lines[idx] == "0" || lines[idx] == "1") {
+                app.lazy_lines = lines[idx] == "1";
                 idx += 1;
             }
-            
-            while idx < all_lines.len() && !all_lines[idx].is_empty() {
-                app.folders.push(PathBuf::from(all_lines[idx]));
+            if idx < lines.len() {
+                let active_names: HashSet<&str> =
+                    lines[idx].split('|').filter(|s| !s.is_empty()).collect();
+                if !active_names.is_empty() {
+                    for p in &mut app.profiles {
+                        p.active = active_names.contains(p.name.as_str());
+                    }
+                }
                 idx += 1;
             }
-            while idx < all_lines.len() && all_lines[idx].is_empty() {
-                idx += 1;
-            }
-            while idx < all_lines.len() {
-                app.search_history.push(all_lines[idx].to_string());
+            while idx < lines.len() {
+                let h = lines[idx].trim();
+                if !h.is_empty() {
+                    app.search_history.push(h.to_string());
+                }
                 idx += 1;
             }
         }
+
         app
     }
 }
+
 impl FileSearcherApp {
+    fn save_global_config(&self) {
+        let mut s = String::new();
+        s.push_str(if self.lazy_lines { "1\n" } else { "0\n" });
+        let active_list: Vec<&str> = self
+            .profiles
+            .iter()
+            .filter(|p| p.active)
+            .map(|p| p.name.as_str())
+            .collect();
+        s.push_str(&active_list.join("|"));
+        s.push('\n');
+        for h in &self.search_history {
+            s.push_str(h);
+            s.push('\n');
+        }
+        let _ = std::fs::write(GLOBAL_CFG_FILE, s);
+    }
+
+    fn add_to_history(&mut self, query: String) {
+        if query.trim().is_empty() {
+            return;
+        }
+        self.search_history.retain(|h| h != &query);
+        self.search_history.insert(0, query);
+        if self.search_history.len() > MAX_HISTORY {
+            self.search_history.truncate(MAX_HISTORY);
+        }
+        self.save_global_config();
+    }
+
     fn rebuild_rows(&mut self) {
-        
         self.cached_rows.clear();
         for (path, lines) in &self.results {
-            let name = path
-                .rsplit('\\')
-                .next()
-                .or_else(|| path.rsplit('/').next())
-                .unwrap_or(path)
-                .to_string();
+            let base_name = path
+            .rsplit('\\')
+            .next()
+            .or_else(|| path.rsplit('/').next())
+            .unwrap_or(path);
+        let name = if path.contains(archive_parser::ARCHIVE_SEP) {
+            format!("📦 {}", base_name)
+        } else {
+            base_name.to_string()
+        };
+
             let expanded = self.expanded_files.contains(path);
 
             self.cached_rows.push(ResultRow::FileHeader {
@@ -493,51 +670,15 @@ impl FileSearcherApp {
         }
     }
 
-    fn save_config(&self) {
-        let mut s = String::new();
-        s.push_str(&self.index_path);
-        s.push('\n');
-        s.push_str(&self.extensions);
-        s.push('\n');
-        s.push_str(if self.lazy_lines { "1\n" } else { "0\n" });
-
-        for f in &self.folders {
-            s.push_str(&f.to_string_lossy());
-            s.push('\n');
-        }
-        s.push('\n');
-        for h in &self.search_history {
-            s.push_str(h);
-            s.push('\n');
-        }
-        let _ = std::fs::write(CONFIG_FILE, s);
-    }
-    fn add_to_history(&mut self, query: String) {
-        if query.trim().is_empty() {
+    fn run_indexing_profiles(&mut self, targets: Vec<IndexProfile>, full_rebuild: bool) {
+        if self.is_indexing || targets.is_empty() {
             return;
         }
-        self.search_history.retain(|h| h != &query);
-        self.search_history.insert(0, query);
-        if self.search_history.len() > MAX_HISTORY {
-            self.search_history.truncate(MAX_HISTORY);
+        for p in &targets {
+            p.save_meta();
         }
-        self.save_config();
-    }
-    fn run_indexing(&mut self, full_rebuild: bool) {
-        let extensions: Vec<String> = self
-            .extensions
-            .split(',')
-            .map(|s| {
-                s.trim()
-                    .trim_start_matches('*')
-                    .trim_start_matches('.')
-                    .to_lowercase()
-            })
-            .filter(|s| !s.is_empty())
-            .collect();
-        self.save_config();
-        let folders = self.folders.clone();
-        let index_path = PathBuf::from(&self.index_path);
+        self.save_global_config();
+
         let progress = Arc::new(IndexProgress::default());
         *progress.phase.lock().unwrap() = Some(Phase::Indexing);
         self.progress = progress.clone();
@@ -546,136 +687,300 @@ impl FileSearcherApp {
         self.is_indexing = true;
         self.cancel_confirm = false;
         self.status = if full_rebuild {
-            "Полная пересборка индекса…".to_string()
+            "Полная пересборка выбранных индексов…".to_string()
         } else {
-            "Инкрементальное обновление индекса…".to_string()
+            "Инкрементальное обновление выбранных индексов…".to_string()
         };
         self.results.clear();
         self.cached_rows.clear();
 
         thread::spawn(move || {
-            // 1. Открываем существующий индекс (если не нажата полная пересборка) или создаём новый
-            let (idx, existing_mtimes) = if !full_rebuild {
-                match SearchIndex::open(&index_path) {
-                    Ok(existing) => {
-                        let mtimes = existing.load_indexed_mtimes().unwrap_or_default();
-                        (existing, mtimes)
-                    }
-                    Err(_) => {
-                        let _ = std::fs::remove_dir_all(&index_path);
-                        match SearchIndex::new(&index_path) {
-                            Ok(i) => (i, std::collections::HashMap::new()),
-                            Err(e) => {
-                                *progress.error.lock().unwrap() = Some(e.to_string());
-                                progress.finished.store(true, Ordering::Release);
-                                return;
+            for prof in targets {
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                if prof.folders.is_empty() {
+                    continue;
+                }
+                *progress.current_name.lock().unwrap() = prof.name.clone();
+                let index_path = prof.dir_path();
+                let (extensions, all_files_mode) = parse_extensions(&prof.extensions);
+                let skip_binaries = prof.skip_binaries && all_files_mode;
+
+                let (idx, existing_mtimes) = if !full_rebuild {
+                    match SearchIndex::open(&index_path) {
+                        Ok(existing) => {
+                            let mtimes = existing.load_indexed_mtimes().unwrap_or_default();
+                            (existing, mtimes)
+                        }
+                        Err(_) => {
+                            let _ = std::fs::remove_dir_all(&index_path);
+                            match SearchIndex::new(&index_path) {
+                                Ok(i) => (i, std::collections::HashMap::new()),
+                                Err(e) => {
+                                    *progress.error.lock().unwrap() = Some(e.to_string());
+                                    progress.finished.store(true, Ordering::Release);
+                                    return;
+                                }
                             }
                         }
                     }
-                }
-            } else {
-                let _ = std::fs::remove_dir_all(&index_path);
-                match SearchIndex::new(&index_path) {
-                    Ok(i) => (i, std::collections::HashMap::new()),
+                } else {
+                    let _ = std::fs::remove_dir_all(&index_path);
+                    match SearchIndex::new(&index_path) {
+                        Ok(i) => (i, std::collections::HashMap::new()),
+                        Err(e) => {
+                            *progress.error.lock().unwrap() = Some(e.to_string());
+                            progress.finished.store(true, Ordering::Release);
+                            return;
+                        }
+                    }
+                };
+                prof.save_meta();
+
+                let mut writer = match idx.index.writer(150_000_000) {
+                    Ok(w) => w,
                     Err(e) => {
                         *progress.error.lock().unwrap() = Some(e.to_string());
                         progress.finished.store(true, Ordering::Release);
                         return;
                     }
-                }
-            };
+                };
 
-            let mut writer = match idx.index.writer(150_000_000) {
-                Ok(w) => w,
-                Err(e) => {
-                    *progress.error.lock().unwrap() = Some(e.to_string());
-                    progress.finished.store(true, Ordering::Release);
-                    return;
-                }
-            };
+                let (tx, rx) = std::sync::mpsc::sync_channel::<PathBuf>(2048);
+                let stop_walker = stop.clone();
+                let progress_walker = progress.clone();
+                let folders = prof.folders.clone();
 
-            // Канал для потоковой передачи файлов прямо во время обхода папок
-            let (tx, rx) = std::sync::mpsc::sync_channel::<PathBuf>(2048);
-            let stop_walker = stop.clone();
-            let progress_walker = progress.clone();
-
-            let walker_handle = thread::spawn(move || {
-                for f in &folders {
-                    if stop_walker.load(Ordering::Relaxed) {
-                        break;
+                let walker_extensions = extensions.clone();
+                let walker_handle = thread::spawn(move || {
+                    for f in &folders {
+                        if stop_walker.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        stream_files(
+                            f,
+                            &walker_extensions,
+                            all_files_mode,
+                            0,
+                            &stop_walker,
+                            &tx,
+                            &progress_walker.total,
+                        );
                     }
-                    stream_files(f, &extensions, 0, &stop_walker, &tx, &progress_walker.total);
-                }
-            });
+                });
 
-            // Множество путей, которые реально есть на диске (чтобы потом удалить из индекса удалённые файлы)
-            let seen_paths = Mutex::new(HashSet::with_capacity(existing_mtimes.len()));
 
-            // Параллельная индексация потока файлов по мере их поступления из канала
-            rx.into_iter().par_bridge().for_each(|file_path| {
-                if stop.load(Ordering::Relaxed) {
-                    return;
-                }
-                let path_str = file_path.to_string_lossy().to_string();
-                let mtime = get_file_mtime(&file_path);
-                seen_paths.lock().unwrap().insert(path_str.clone());
+                let seen_paths = Mutex::new(HashSet::with_capacity(existing_mtimes.len()));
 
-                // Проверяем, не совпадает ли дата изменения с уже проиндексированной версией
-                if let Some(&old_mtime) = existing_mtimes.get(&path_str) {
-                    if old_mtime == mtime && mtime != 0 {
+                rx.into_iter().par_bridge().for_each(|file_path| {
+                    if stop.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    let path_str = file_path.to_string_lossy().to_string();
+                    let mtime = get_file_mtime(&file_path);
+
+                    // 1. Ветка для архивов (.zip, .7z, .tar.gz, .rar)
+                    if archive_parser::is_archive_path(&file_path) {
+                        let prefix = format!("{}{}", path_str, archive_parser::ARCHIVE_SEP);
+                        let archive_unchanged = mtime != 0
+                            && existing_mtimes
+                                .iter()
+                                .any(|(k, &old_mt)| k.starts_with(&prefix) && old_mt == mtime);
+
+                        if archive_unchanged {
+                            let mut seen = seen_paths.lock().unwrap();
+                            for k in existing_mtimes.keys() {
+                                if k.starts_with(&prefix) {
+                                    seen.insert(k.clone());
+                                }
+                            }
+                            progress.done.fetch_add(1, Ordering::Relaxed);
+                            return;
+                        }
+
+                        // Удаляем старые записи этого архива, если он обновился
+                        for k in existing_mtimes.keys() {
+                            if k.starts_with(&prefix) {
+                                writer
+                                    .delete_term(tantivy::Term::from_field_text(idx.path_field, k));
+                            }
+                        }
+
+                        let entries = archive_parser::extract_archive_entries(
+                            &file_path,
+                            &extensions,
+                            all_files_mode,
+                            skip_binaries,
+                        );
+                        let mut seen = seen_paths.lock().unwrap();
+                        for (vpath, content) in entries {
+                            seen.insert(vpath.clone());
+                            let _ = writer.add_document(doc!(
+                                idx.content_field => content,
+                                idx.path_field => vpath,
+                                idx.mtime_field => mtime,
+                            ));
+                        }
                         progress.done.fetch_add(1, Ordering::Relaxed);
                         return;
                     }
-                    // Файл изменился — удаляем старую версию документа из Tantivy
-                    writer.delete_term(tantivy::Term::from_field_text(idx.path_field, &path_str));
-                }
 
-                if let Ok(bytes) = std::fs::read(&file_path) {
-                    let content = String::from_utf8_lossy(&bytes).into_owned();
-                    if !content.trim().is_empty() {
+                    // 2. Ветка для обычных файлов, PDF и Office
+                    seen_paths.lock().unwrap().insert(path_str.clone());
+
+                    if let Some(&old_mtime) = existing_mtimes.get(&path_str) {
+                        if old_mtime == mtime && mtime != 0 {
+                            progress.done.fetch_add(1, Ordering::Relaxed);
+                            return;
+                        }
+                        writer
+                            .delete_term(tantivy::Term::from_field_text(idx.path_field, &path_str));
+                    }
+
+                    let ext = file_path
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+
+                    let extracted_text = if pdf_parser::is_pdf_ext(&ext) {
+                        pdf_parser::extract_pdf_from_path(&file_path)
+                    } else if office_parser::is_office_ext(&ext) {
+                        office_parser::extract_office_from_path(&file_path)
+                    } else {
+                        if skip_binaries && is_likely_binary_file(&file_path) {
+                            progress.done.fetch_add(1, Ordering::Relaxed);
+                            return;
+                        }
+                        std::fs::read(&file_path).ok().and_then(|bytes| {
+                            let s = String::from_utf8_lossy(&bytes).into_owned();
+                            if s.trim().is_empty() { None } else { Some(s) }
+                        })
+                    };
+
+                    if let Some(content) = extracted_text {
                         let _ = writer.add_document(doc!(
                             idx.content_field => content,
                             idx.path_field => path_str,
                             idx.mtime_field => mtime,
                         ));
                     }
-                }
-                progress.done.fetch_add(1, Ordering::Relaxed);
-            });
+                    progress.done.fetch_add(1, Ordering::Relaxed);
+                });
 
-            let _ = walker_handle.join();
+                // NOTE: 1 ☝️
+                let _ = walker_handle.join();
 
-            // Если обход не прерывали — удаляем из индекса файлы, которые больше не существуют на диске
-            if !stop.load(Ordering::Relaxed) && !existing_mtimes.is_empty() {
-                let seen = seen_paths.into_inner().unwrap();
-                for old_path in existing_mtimes.keys() {
-                    if !seen.contains(old_path) {
-                        writer.delete_term(tantivy::Term::from_field_text(idx.path_field, old_path));
+                if !stop.load(Ordering::Relaxed) && !existing_mtimes.is_empty() {
+                    let seen = seen_paths.into_inner().unwrap();
+                    for old_path in existing_mtimes.keys() {
+                        if !seen.contains(old_path) {
+                            writer.delete_term(tantivy::Term::from_field_text(
+                                idx.path_field,
+                                old_path,
+                            ));
+                        }
                     }
                 }
+
+                if let Err(e) = writer.commit() {
+                    *progress.error.lock().unwrap() = Some(e.to_string());
+                    break;
+                }
             }
 
-            if let Err(e) = writer.commit() {
-                *progress.error.lock().unwrap() = Some(e.to_string());
-            }
             progress.finished.store(true, Ordering::Release);
         });
     }
 
-       
+    fn merge_active_profiles(&mut self) {
+        let active_profiles: Vec<IndexProfile> =
+            self.profiles.iter().filter(|p| p.active).cloned().collect();
+        if active_profiles.len() < 2 {
+            self.status = "Отметьте галочками минимум 2 индекса для объединения.".to_string();
+            return;
+        }
+
+        let merged_name = active_profiles
+            .iter()
+            .map(|p| p.name.as_str())
+            .collect::<Vec<&str>>()
+            .join("_");
+
+        let mut merged_folders = BTreeSet::new();
+        let mut merged_exts = BTreeSet::new();
+        let mut any_all_mode = false;
+        let mut skip_binaries = true;
+
+        for p in &active_profiles {
+            for f in &p.folders {
+                merged_folders.insert(f.clone());
+            }
+            let (exts, all_mode) = parse_extensions(&p.extensions);
+            if all_mode {
+                any_all_mode = true;
+            } else {
+                for e in exts {
+                    merged_exts.insert(e);
+                }
+            }
+            if !p.skip_binaries {
+                skip_binaries = false;
+            }
+        }
+
+        let mut merged_profile = IndexProfile::new(merged_name.clone());
+        merged_profile.folders = merged_folders.into_iter().collect();
+        merged_profile.extensions = if any_all_mode {
+            String::new()
+        } else {
+            merged_exts.into_iter().collect::<Vec<String>>().join(", ")
+        };
+        merged_profile.skip_binaries = skip_binaries;
+        merged_profile.active = true;
+        merged_profile.save_meta();
+
+        let source_names: Vec<String> = active_profiles
+            .iter()
+            .filter(|p| p.name != merged_name)
+            .map(|p| p.name.clone())
+            .collect();
+
+        for p in &mut self.profiles {
+            if source_names.contains(&p.name) {
+                p.active = false;
+            }
+        }
+
+        if let Some(pos) = self.profiles.iter().position(|p| p.name == merged_name) {
+            self.profiles[pos] = merged_profile.clone();
+            self.selected_profile_idx = pos;
+        } else {
+            self.profiles.push(merged_profile.clone());
+            self.selected_profile_idx = self.profiles.len() - 1;
+        }
+
+        self.pending_delete_after_merge = Some((merged_name, source_names));
+        self.run_indexing_profiles(vec![merged_profile], false);
+    }
+
     fn run_search(&mut self) {
         if self.is_searching {
             return;
         }
-        self.save_config();
-        let index_path = PathBuf::from(&self.index_path);
-        let indexer = match SearchIndex::open(&index_path) {
-            Ok(i) => i,
-            Err(_) => {
-                self.status = "Индекс ещё не создан. Нажмите «Обновить индекс».".to_string();
-                return;
-            }
-        };
+        let active_paths: Vec<PathBuf> = self
+            .profiles
+            .iter()
+            .filter(|p| p.active)
+            .map(|p| p.dir_path())
+            .collect();
+
+        if active_paths.is_empty() {
+            self.status = "Не выбран ни один активный индекс (отметьте галочкой).".to_string();
+            return;
+        }
+
         let re = match build_highlight_regex(&self.query, self.search_opts) {
             Ok(r) => r,
             Err(err_msg) => {
@@ -692,28 +997,37 @@ impl FileSearcherApp {
 
         self.add_to_history(query.clone());
         self.is_searching = true;
-        self.status = "Поиск…".to_string();
+        self.status = "Поиск по активным индексам…".to_string();
 
         let (tx, rx) = std::sync::mpsc::channel();
         self.search_rx = Some(rx);
         let lazy_lines = self.lazy_lines && !use_direct_scan && excluded.is_empty();
 
         thread::spawn(move || {
-            let candidate_paths = if use_direct_scan {
-                match indexer.all_indexed_paths() {
-                    Ok(p) => p,
-                    Err(e) => {
-                        let _ = tx.send(SearchResultData {
-                            results: BTreeMap::new(),
-                            status: format!("Ошибка чтения индекса: {}", e),
-                            regex: re,
-                        });
-                        return;
+            let mut unique_candidates = BTreeSet::new();
+            let mut opened_any = false;
+
+            for idx_path in &active_paths {
+                let indexer = match SearchIndex::open(idx_path) {
+                    Ok(i) => {
+                        opened_any = true;
+                        i
                     }
-                }
-            } else {
-                match indexer.search_candidates(&query) {
-                    Ok(p) => p,
+                    Err(_) => continue,
+                };
+
+                let found = if use_direct_scan {
+                    indexer.all_indexed_paths()
+                } else {
+                    indexer.search_candidates(&query)
+                };
+
+                match found {
+                    Ok(paths) => {
+                        for p in paths {
+                            unique_candidates.insert(p);
+                        }
+                    }
                     Err(e) => {
                         let _ = tx.send(SearchResultData {
                             results: BTreeMap::new(),
@@ -723,17 +1037,29 @@ impl FileSearcherApp {
                         return;
                     }
                 }
-            };
-          
+            }
+
+            if !opened_any {
+                let _ = tx.send(SearchResultData {
+                    results: BTreeMap::new(),
+                    status: "Активные индексы ещё не построены. Нажмите «Обновить активные»."
+                        .to_string(),
+                    regex: re,
+                });
+                return;
+            }
+
             let mut res = BTreeMap::new();
             let mut total_matches = 0;
 
             if lazy_lines {
-                // Мгновенный режим: не читаем файлы с диска, отдаём только пути из индекса
-                for path in candidate_paths {
+                for path in unique_candidates {
                     res.insert(path, Vec::new());
                 }
-                let status = format!("Найдено файлов: {} (кликните по файлу для просмотра строк)", res.len());
+                let status = format!(
+                    "Найдено файлов: {} (кликните по файлу для просмотра строк)",
+                    res.len()
+                );
                 let _ = tx.send(SearchResultData {
                     results: res,
                     status,
@@ -742,12 +1068,11 @@ impl FileSearcherApp {
                 return;
             }
 
-            // Полный режим: параллельно читаем файлы и ищем строки
-            let matched_files: Vec<(String, Vec<(u64, String)>)> = candidate_paths
+            let candidate_vec: Vec<String> = unique_candidates.into_iter().collect();
+            let matched_files: Vec<(String, Vec<(u64, String)>)> = candidate_vec
                 .into_par_iter()
                 .filter_map(|path| {
-                    let bytes = std::fs::read(&path).ok()?;
-                    let content = String::from_utf8_lossy(&bytes);
+                    let content = load_any_text_by_virtual_path(&path)?;
 
                     if !excluded.is_empty() {
                         let hay = if opts.case_sensitive {
@@ -777,9 +1102,6 @@ impl FileSearcherApp {
                 })
                 .collect();
 
-         
-
-
             for (path, lines) in matched_files {
                 total_matches += lines.len();
                 res.insert(path, lines);
@@ -796,18 +1118,19 @@ impl FileSearcherApp {
 
     fn load_file_preview(&mut self, path: &str, matched: &[(u64, String)], target_line: u64) {
         self.selected_file = Some(path.to_string());
-        if let Ok(bytes) = std::fs::read(path) {
-            self.file_content = String::from_utf8_lossy(&bytes).into_owned();
+        if let Some(text) = load_any_text_by_virtual_path(path) {
+            self.file_content = text;
             self.matched_lines = matched.iter().map(|(n, _)| *n).collect();
             self.target_scroll_line = Some(target_line);
         } else {
-            self.file_content = "Не удалось прочитать файл".to_string();
+            self.file_content = "Не удалось прочитать файл или извлечь текст".to_string();
             self.matched_lines.clear();
             self.target_scroll_line = None;
         }
     }
 
 }
+
 impl eframe::App for FileSearcherApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         if let Some(rx) = &self.search_rx {
@@ -816,7 +1139,7 @@ impl eframe::App for FileSearcherApp {
                 self.status = data.status;
                 self.compiled_regex = data.regex;
                 self.expanded_files.clear();
-                self.rebuild_rows(); // <-- пересобираем 1 раз
+                self.rebuild_rows();
                 self.is_searching = false;
                 self.search_rx = None;
             } else {
@@ -827,13 +1150,16 @@ impl eframe::App for FileSearcherApp {
         if self.cancel_confirm && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             self.cancel_confirm = false;
         }
+
         if self.is_indexing {
             let done = self.progress.done.load(Ordering::Relaxed);
             let total = self.progress.total.load(Ordering::Relaxed);
             let phase = *self.progress.phase.lock().unwrap();
+            let cur_name = self.progress.current_name.lock().unwrap().clone();
             let finished = self.progress.finished.load(Ordering::Acquire);
             let err = self.progress.error.lock().unwrap().clone();
             let stopped = self.stop.load(Ordering::Relaxed);
+
             egui::TopBottomPanel::top("index_bar").show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     match phase {
@@ -843,12 +1169,11 @@ impl eframe::App for FileSearcherApp {
                             } else {
                                 0.0
                             };
-                            ui.add(
-                                egui::ProgressBar::new(frac)
-                                    .text(format!("Обработано: {} из найденных {}", done, total)),
-                            );
+                            ui.add(egui::ProgressBar::new(frac).text(format!(
+                                "[{}] Обработано: {} из найденных {}",
+                                cur_name, done, total
+                            )));
                         }
-
                         None => {
                             ui.label("Подготовка…");
                         }
@@ -871,116 +1196,261 @@ impl eframe::App for FileSearcherApp {
                     });
                 });
             });
+
             if finished {
                 self.is_indexing = false;
                 self.status = match err {
                     Some(e) => format!("Ошибка индексации: {}", e),
-                    None if stopped => format!("Индексация прервана. Файлов: {}", done),
-                    None => format!("Проиндексировано файлов: {}", done),
+                    None if stopped => format!("Индексация прервана. Обработано: {}", done),
+                    None => format!("Готово! Обработано файлов: {}", done),
                 };
             } else {
                 ctx.request_repaint();
             }
         }
+
+        if !self.is_indexing {
+            if let Some((merged_name, sources)) = self.pending_delete_after_merge.clone() {
+                if !sources.is_empty() {
+                    egui::TopBottomPanel::top("merge_confirm_bar").show(ctx, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(format!(
+                                "Индекс «{}» создан. Удалить исходные ({})?",
+                                merged_name,
+                                sources.join(", ")
+                            ));
+                            if ui.button("Да, удалить").clicked() {
+                                for name in &sources {
+                                    let _ = std::fs::remove_dir_all(
+                                        PathBuf::from(BASE_INDEX_DIR).join(name),
+                                    );
+                                }
+                                self.profiles.retain(|p| !sources.contains(&p.name));
+                                if self.selected_profile_idx >= self.profiles.len() {
+                                    self.selected_profile_idx =
+                                        self.profiles.len().saturating_sub(1);
+                                }
+                                self.save_global_config();
+                                self.pending_delete_after_merge = None;
+                                self.status = "Исходные индексы удалены.".to_string();
+                            }
+                            if ui.button("Нет, оставить").clicked() {
+                                self.pending_delete_after_merge = None;
+                            }
+                        });
+                    });
+                } else {
+                    self.pending_delete_after_merge = None;
+                }
+            }
+        }
+
         egui::SidePanel::left("left_panel")
-            .default_width(390.0)
+            .default_width(410.0)
             .show(ctx, |ui| {
                 ui.heading("FileSearcher");
                 ui.separator();
-                ui.heading("Настройки");
-                ui.label("Папки для индексации:");
-                for folder in self.folders.clone() {
+
+                ui.heading("Индексы (.search_index)");
+                let mut delete_idx: Option<usize> = None;
+                let mut active_changed = false;
+
+                egui::Frame::group(ui.style()).show(ui, |ui| {
+                    for i in 0..self.profiles.len() {
+                        ui.horizontal(|ui| {
+                            if ui.checkbox(&mut self.profiles[i].active, "").changed() {
+                                active_changed = true;
+                            }
+                            let is_selected = self.selected_profile_idx == i;
+                            let title = format!(
+                                "{} ({} пап.)",
+                                self.profiles[i].name,
+                                self.profiles[i].folders.len()
+                            );
+                            if ui.selectable_label(is_selected, title).clicked() {
+                                self.selected_profile_idx = i;
+                            }
+                            if self.profiles.len() > 1 {
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui
+                                            .small_button("🗑")
+                                            .on_hover_text("Удалить этот индекс с диска")
+                                            .clicked()
+                                        {
+                                            delete_idx = Some(i);
+                                        }
+                                    },
+                                );
+                            }
+                        });
+                    }
+
                     ui.horizontal(|ui| {
-                        let short = folder
-                            .file_name()
-                            .map(|n| n.to_string_lossy().to_string())
-                            .unwrap_or_else(|| folder.to_string_lossy().to_string());
-                        ui.label(short);
-                        if ui.small_button("x").clicked() {
-                            self.folders.retain(|f| f != &folder);
-                            self.save_config();
+                        ui.add_sized(
+                            [250.0, 20.0],
+                            egui::TextEdit::singleline(&mut self.new_index_name)
+                                .hint_text("Имя нового индекса..."),
+                        );
+                        if ui.button("+ Создать").clicked() {
+                            let clean_name: String = self
+                                .new_index_name
+                                .trim()
+                                .chars()
+                                .map(|c| {
+                                    if c.is_alphanumeric() || c == '_' || c == '-' {
+                                        c
+                                    } else {
+                                        '_'
+                                    }
+                                })
+                                .collect();
+                            if !clean_name.is_empty()
+                                && !self.profiles.iter().any(|p| p.name == clean_name)
+                            {
+                                let prof = IndexProfile::new(clean_name);
+                                prof.save_meta();
+                                self.profiles.push(prof);
+                                self.selected_profile_idx = self.profiles.len() - 1;
+                                self.new_index_name.clear();
+                                self.save_global_config();
+                            }
                         }
                     });
-                }
-                if ui.button("+ Добавить папку").clicked() {
-                    if let Some(folder) = FileDialog::new().pick_folder() {
-                        if !self.folders.contains(&folder) {
-                            self.folders.push(folder);
-                            self.save_config();
-                        }
-                    }
-                }
-                ui.add_space(6.0);
-                ui.label("Расширения (через запятую, пусто = все):");
-                ui.text_edit_singleline(&mut self.extensions);
-                ui.add_space(6.0);
-               
-                ui.label("Путь к индексу:");
-                ui.horizontal(|ui| {
-                    ui.add_sized([220.0, 20.0], egui::TextEdit::singleline(&mut self.index_path));
+
+                    let active_count = self.profiles.iter().filter(|p| p.active).count();
                     if ui
-                        .button("📂")
-                        .on_hover_text("Загрузить / выбрать сохранённый индекс")
+                        .add_enabled(
+                            active_count >= 2 && !self.is_indexing,
+                            egui::Button::new(format!(
+                                "Объединить активные индексы ({})",
+                                active_count
+                            )),
+                        )
+                        .on_hover_text(
+                            "Создаст индекс имя1_имя2 по всем путям и расширениям отмеченных индексов",
+                        )
                         .clicked()
                     {
-                        if let Some(dir) = FileDialog::new().pick_folder() {
-                            self.index_path = dir.to_string_lossy().to_string();
-                            self.save_config();
-                            self.status = format!("Подключён индекс: {}", self.index_path);
-                        }
+                        self.merge_active_profiles();
                     }
-                    if ui
-                        .button("💾")
-                        .on_hover_text("Сохранить резервную копию индекса в другую папку")
-                        .clicked()
-                    {
-                        if let Some(dest) = FileDialog::new().pick_folder() {
-                            match copy_dir_all(std::path::Path::new(&self.index_path), &dest) {
-                                Ok(n) => {
-                                    self.status =
-                                        format!("Индекс сохранён ({} файлов) в {:?}", n, dest)
-                                }
-                                Err(e) => self.status = format!("Ошибка сохранения: {}", e),
+                });
+
+                if active_changed {
+                    self.save_global_config();
+                }
+
+                if let Some(idx) = delete_idx {
+                    let removed = self.profiles.remove(idx);
+                    let _ = std::fs::remove_dir_all(removed.dir_path());
+                    if self.selected_profile_idx >= self.profiles.len() {
+                        self.selected_profile_idx = self.profiles.len().saturating_sub(1);
+                    }
+                    self.save_global_config();
+                }
+
+                if self.selected_profile_idx < self.profiles.len() {
+                    let sel_idx = self.selected_profile_idx;
+                    ui.add_space(4.0);
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "Настройки индекса «{}»:",
+                            self.profiles[sel_idx].name
+                        ))
+                        .strong(),
+                    );
+
+                    let mut meta_dirty = false;
+                    let folders_clone = self.profiles[sel_idx].folders.clone();
+                    for folder in folders_clone {
+                        ui.horizontal(|ui| {
+                            let short = folder
+                                .file_name()
+                                .map(|n| n.to_string_lossy().to_string())
+                                .unwrap_or_else(|| folder.to_string_lossy().to_string());
+                            ui.label(short)
+                                .on_hover_text(folder.to_string_lossy().to_string());
+                            if ui.small_button("x").clicked() {
+                                self.profiles[sel_idx].folders.retain(|f| f != &folder);
+                                meta_dirty = true;
+                            }
+                        });
+                    }
+                    if ui.button("+ Добавить папку в индекс").clicked() {
+                        if let Some(folder) = FileDialog::new().pick_folder() {
+                            if !self.profiles[sel_idx].folders.contains(&folder) {
+                                self.profiles[sel_idx].folders.push(folder);
+                                meta_dirty = true;
                             }
                         }
                     }
-                });
+
+                    ui.label("Расширения (пусто или * = все файлы):");
+                    if ui
+                        .text_edit_singleline(&mut self.profiles[sel_idx].extensions)
+                        .changed()
+                    {
+                        meta_dirty = true;
+                    }
+
+                    if ui
+                        .checkbox(
+                            &mut self.profiles[sel_idx].skip_binaries,
+                            "Не индексировать бинарные файлы (при пустой маске / *)",
+                        )
+                        .on_hover_text("Автоматически пропускает .exe, .dll, картинки, базы данных и любые файлы с нулевыми байтами")
+                        .changed()
+                    {
+                        meta_dirty = true;
+                    }
+
+                    if meta_dirty {
+                        self.profiles[sel_idx].save_meta();
+                    }
+                }
 
                 ui.add_space(4.0);
                 if ui
-                    .checkbox(&mut self.lazy_lines, "Мгновенный поиск (подгружать строки по клику)")
-                    .on_hover_text("Вкл: список файлов появляется за 10 мс, строки читаются при раскрытии файла.\nВыкл: сразу сканирует строки во всех файлах (медленнее на больших объёмах).")
+                    .checkbox(
+                        &mut self.lazy_lines,
+                        "Мгновенный поиск (подгружать строки по клику)",
+                    )
                     .changed()
                 {
-                    self.save_config();
+                    self.save_global_config();
                 }
 
-                ui.add_space(6.0);
-                let can_index = !self.is_indexing && !self.folders.is_empty();
+                let active_targets: Vec<IndexProfile> = self
+                    .profiles
+                    .iter()
+                    .filter(|p| p.active && !p.folders.is_empty())
+                    .cloned()
+                    .collect();
+                let can_index = !self.is_indexing && !active_targets.is_empty();
+
                 ui.horizontal(|ui| {
                     if ui
-                        .add_enabled(can_index, egui::Button::new("Обновить индекс"))
-                        .on_hover_text("Инкрементально: читает только новые и изменённые файлы")
+                        .add_enabled(can_index, egui::Button::new("Обновить активные"))
+                        .on_hover_text("Инкрементально обновить все индексы, отмеченные галочкой")
                         .clicked()
                     {
-                        self.run_indexing(false);
+                        self.run_indexing_profiles(active_targets.clone(), false);
                     }
                     if ui
-                        .add_enabled(can_index, egui::Button::new("Пересобрать с нуля"))
-                        .on_hover_text("Удалить старый индекс и проиндексировать все файлы заново")
+                        .add_enabled(can_index, egui::Button::new("Пересобрать активные"))
+                        .on_hover_text("Пересобрать с нуля все индексы, отмеченные галочкой")
                         .clicked()
                     {
-                        self.run_indexing(true);
+                        self.run_indexing_profiles(active_targets, true);
                     }
                 });
-
-
 
                 ui.separator();
                 ui.heading("Поиск");
                 ui.horizontal(|ui| {
                     let response = ui.add_sized(
-                        [245.0, 22.0],
+                        [260.0, 22.0],
                         egui::TextEdit::singleline(&mut self.query).hint_text("Введите запрос..."),
                     );
                     if response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
@@ -991,17 +1461,21 @@ impl eframe::App for FileSearcherApp {
                     if ui.button("🕐").on_hover_text("История поиска").clicked() {
                         self.show_history = !self.show_history;
                     }
-                    if ui.button("Найти").clicked() && !self.query.is_empty() {
+                    if ui
+                        .add_enabled(!self.is_searching, egui::Button::new("Найти"))
+                        .clicked()
+                        && !self.query.is_empty()
+                    {
                         self.run_search();
                     }
                 });
-                // Панель режимов поиска
+
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
                     let mut opts_changed = false;
                     opts_changed |= ui
                         .toggle_value(&mut self.search_opts.case_sensitive, "Aa")
-                        .on_hover_text("Учитывать регистр (большие/маленькие буквы)")
+                        .on_hover_text("Учитывать регистр")
                         .changed();
                     opts_changed |= ui
                         .toggle_value(&mut self.search_opts.whole_word, "W")
@@ -1011,17 +1485,14 @@ impl eframe::App for FileSearcherApp {
                         .toggle_value(&mut self.search_opts.use_regex, ".*")
                         .on_hover_text("Регулярное выражение (Regex)")
                         .changed();
-                    if ui
-                        .button("?")
-                        .on_hover_text("Справка по операторам")
-                        .clicked()
-                    {
+                    if ui.button("?").on_hover_text("Справка по операторам").clicked() {
                         self.show_help = !self.show_help;
                     }
                     if opts_changed && !self.query.is_empty() {
                         self.run_search();
                     }
                 });
+
                 if self.show_help {
                     egui::Frame::group(ui.style()).show(ui, |ui| {
                         ui.label(egui::RichText::new("Операторы поиска:").strong());
@@ -1034,11 +1505,11 @@ impl eframe::App for FileSearcherApp {
                         ui.label("• [.*] — регулярные выражения (Regex)");
                     });
                 }
+
                 if self.show_history && !self.search_history.is_empty() {
                     egui::Frame::popup(&ctx.style()).show(ui, |ui| {
                         ui.set_max_width(280.0);
                         let mut clicked_hist: Option<String> = None;
-
                         let mut clear_clicked = false;
                         for (idx, hist) in self.search_history.iter().enumerate() {
                             ui.push_id(idx, |ui| {
@@ -1061,13 +1532,15 @@ impl eframe::App for FileSearcherApp {
                         if clear_clicked {
                             self.search_history.clear();
                             self.show_history = false;
-                            self.save_config();
+                            self.save_global_config();
                         }
                     });
                 }
+
                 ui.add_space(6.0);
                 ui.label(&self.status);
                 ui.separator();
+
                 let mut clicked: Option<(String, u64)> = None;
                 let mut toggle_path: Option<String> = None;
                 let row_height = 20.0;
@@ -1075,6 +1548,7 @@ impl eframe::App for FileSearcherApp {
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show_rows(ui, row_height, self.cached_rows.len(), |ui, row_range| {
+                        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
                         for idx in row_range {
                             match &self.cached_rows[idx] {
                                 ResultRow::FileHeader {
@@ -1089,21 +1563,25 @@ impl eframe::App for FileSearcherApp {
                                     } else {
                                         format!("{} {} ({})", arrow, name, count)
                                     };
-                                    if ui.selectable_label(*expanded, label).clicked() {
+                                    if ui
+                                        .selectable_label(*expanded, label)
+                                        .on_hover_text(path)
+                                        .clicked()
+                                    {
                                         toggle_path = Some(path.clone());
                                     }
                                 }
-
                                 ResultRow::FilePath(path) => {
                                     ui.label(
                                         egui::RichText::new(format!("    {}", path))
                                             .small()
                                             .color(egui::Color32::GRAY),
-                                    );
+                                    )
+                                    .on_hover_text(path);
                                 }
                                 ResultRow::MatchLine { path, ln, content } => {
                                     let t = format!("    {:>4}: {}", ln + 1, content.trim_end());
-                                    if ui.button(t).clicked() {
+                                    if ui.button(&t).on_hover_text(content.trim()).clicked() {
                                         clicked = Some((path.clone(), *ln));
                                     }
                                 }
@@ -1111,29 +1589,31 @@ impl eframe::App for FileSearcherApp {
                         }
                     });
 
-                    if let Some(p) = toggle_path {
-                        if !self.expanded_files.remove(&p) {
-                            // Если строки для этого файла ещё не загружены (быстрый режим) — читаем только этот один файл
-                            if let Some(lines) = self.results.get_mut(&p) {
-                                if lines.is_empty() {
-                                    if let Ok(bytes) = std::fs::read(&p) {
-                                        let content = String::from_utf8_lossy(&bytes);
-                                        for (li, line) in content.lines().enumerate() {
-                                            if !find_line_spans(line, &self.compiled_regex).is_empty() {
-                                                lines.push((li as u64, line.to_string()));
+                if let Some(p) = toggle_path {
+                    if !self.expanded_files.remove(&p) {
+                        if let Some(lines) = self.results.get_mut(&p) {
+                            if lines.is_empty() {
+                                if let Some(lines) = self.results.get_mut(&p) {
+                                    if lines.is_empty() {
+                                        if let Some(content) = load_any_text_by_virtual_path(&p) {
+                                            for (li, line) in content.lines().enumerate() {
+                                                if !find_line_spans(line, &self.compiled_regex).is_empty() {
+                                                    lines.push((li as u64, line.to_string()));
+                                                }
                                             }
-                                        }
-                                        if lines.is_empty() {
-                                            lines.push((0, "(совпадение в файле)".to_string()));
+                                            if lines.is_empty() {
+                                                lines.push((0, "(совпадение в файле)".to_string()));
+                                            }
                                         }
                                     }
                                 }
+           
                             }
-                            self.expanded_files.insert(p);
                         }
-                        self.rebuild_rows();
+                        self.expanded_files.insert(p);
                     }
-                    
+                    self.rebuild_rows();
+                }
 
                 if let Some((path, target_ln)) = clicked {
                     if let Some(lines) = self.results.get(&path).cloned() {
@@ -1141,6 +1621,7 @@ impl eframe::App for FileSearcherApp {
                     }
                 }
             });
+
         egui::CentralPanel::default().show(ctx, |ui| {
             if let Some(ref path) = self.selected_file {
                 ui.horizontal(|ui| {
@@ -1215,8 +1696,6 @@ impl eframe::App for FileSearcherApp {
         });
     }
 }
-
-
 
 fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
