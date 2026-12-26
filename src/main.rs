@@ -516,6 +516,7 @@ struct FileSearcherApp {
     expanded_files: HashSet<String>,
     cached_rows: Vec<ResultRow>,
     lazy_lines: bool,
+    result_filter: String,
 }
 
 impl Default for FileSearcherApp {
@@ -571,6 +572,7 @@ impl Default for FileSearcherApp {
             expanded_files: HashSet::new(),
             cached_rows: Vec::new(),
             lazy_lines: true,
+            result_filter: String::new(),
         };
 
         if let Ok(data) = std::fs::read_to_string(GLOBAL_CFG_FILE) {
@@ -601,6 +603,79 @@ impl Default for FileSearcherApp {
 
         app
     }
+}
+
+fn matches_result_filter(path: &str, filter_raw: &str) -> bool {
+    let trimmed = filter_raw.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let path_low = path.to_lowercase();
+    let file_name_low = path
+        .rsplit('\\')
+        .next()
+        .or_else(|| path.rsplit('/').next())
+        .unwrap_or(path)
+        .to_lowercase();
+
+    let mut include_patterns = Vec::new();
+    let mut exclude_patterns = Vec::new();
+
+    for part in trimmed.split(',') {
+        let p = part.trim().to_lowercase();
+        if p.is_empty() {
+            continue;
+        }
+        if let Some(ex) = p.strip_prefix('!').or_else(|| p.strip_prefix('-')) {
+            if !ex.is_empty() {
+                exclude_patterns.push(ex.to_string());
+            }
+        } else {
+            include_patterns.push(p);
+        }
+    }
+
+    let wildcard_match = |pat: &str, text: &str| -> bool {
+        if !pat.contains('*') && !pat.contains('?') {
+            return text.contains(pat);
+        }
+        let mut re_str = String::from("^");
+        for ch in pat.chars() {
+            match ch {
+                '*' => re_str.push_str(".*"),
+                '?' => re_str.push('.'),
+                _ => re_str.push_str(&regex::escape(&ch.to_string())),
+            }
+        }
+        re_str.push('$');
+        Regex::new(&re_str).map(|r| r.is_match(text)).unwrap_or(false)
+    };
+
+    // Сначала проверяем исключения (!*.bak) по имени файла или полному пути
+    for ex in &exclude_patterns {
+        let target = if ex.contains('\\') || ex.contains('/') {
+            &path_low
+        } else {
+            &file_name_low
+        };
+        if wildcard_match(ex, target) {
+            return false;
+        }
+    }
+
+    if include_patterns.is_empty() {
+        return true;
+    }
+
+    // Должно совпасть хотя бы с одной положительной маской
+    include_patterns.iter().any(|inc| {
+        let target = if inc.contains('\\') || inc.contains('/') {
+            &path_low
+        } else {
+            &file_name_low
+        };
+        wildcard_match(inc, target)
+    })
 }
 
 impl FileSearcherApp {
@@ -637,17 +712,19 @@ impl FileSearcherApp {
     fn rebuild_rows(&mut self) {
         self.cached_rows.clear();
         for (path, lines) in &self.results {
+            if !matches_result_filter(path, &self.result_filter) {
+                continue;
+            }
             let base_name = path
-            .rsplit('\\')
-            .next()
-            .or_else(|| path.rsplit('/').next())
-            .unwrap_or(path);
-        let name = if path.contains(archive_parser::ARCHIVE_SEP) {
-            format!("📦 {}", base_name)
-        } else {
-            base_name.to_string()
-        };
-
+                .rsplit('\\')
+                .next()
+                .or_else(|| path.rsplit('/').next())
+                .unwrap_or(path);
+            let name = if path.contains(archive_parser::ARCHIVE_SEP) {
+                format!("📦 {}", base_name)
+            } else {
+                base_name.to_string()
+            };
             let expanded = self.expanded_files.contains(path);
 
             self.cached_rows.push(ResultRow::FileHeader {
@@ -1539,6 +1616,21 @@ impl eframe::App for FileSearcherApp {
 
                 ui.add_space(6.0);
                 ui.label(&self.status);
+                ui.horizontal(|ui| {
+                    ui.label("Фильтр:");
+                    let filter_resp = ui.add_sized(
+                        [240.0, 20.0],
+                        egui::TextEdit::singleline(&mut self.result_filter)
+                            .hint_text("*.cpp, *test*, !*.bak..."),
+                    );
+                    if filter_resp.changed() {
+                        self.rebuild_rows();
+                    }
+                    if !self.result_filter.is_empty() && ui.small_button("✖").clicked() {
+                        self.result_filter.clear();
+                        self.rebuild_rows();
+                    }
+                });
                 ui.separator();
 
                 let mut clicked: Option<(String, u64)> = None;
