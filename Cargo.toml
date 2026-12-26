@@ -1,0 +1,11 @@
+[package]
+name = "filesearcher"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+tantivy = "0.22"
+eframe = "0.29"
+rfd = "0.14"
+rayon = "1.10"
+regex = "1.11"
