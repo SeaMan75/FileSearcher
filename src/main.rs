@@ -1,11 +1,12 @@
 mod archive_parser;
 mod office_parser;
 mod pdf_parser;
+mod folder_tree;
+
 
 use eframe::egui;
 use rayon::prelude::*;
 use regex::{Regex, RegexBuilder};
-use rfd::FileDialog;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -517,6 +518,7 @@ struct FileSearcherApp {
     cached_rows: Vec<ResultRow>,
     lazy_lines: bool,
     result_filter: String,
+    folder_tree_dialog: folder_tree::FolderTreeDialog,
 }
 
 impl Default for FileSearcherApp {
@@ -573,6 +575,7 @@ impl Default for FileSearcherApp {
             cached_rows: Vec::new(),
             lazy_lines: true,
             result_filter: String::new(),
+            folder_tree_dialog: folder_tree::FolderTreeDialog::default(),
         };
 
         if let Ok(data) = std::fs::read_to_string(GLOBAL_CFG_FILE) {
@@ -1454,14 +1457,11 @@ impl eframe::App for FileSearcherApp {
                             }
                         });
                     }
-                    if ui.button("+ Добавить папку в индекс").clicked() {
-                        if let Some(folder) = FileDialog::new().pick_folder() {
-                            if !self.profiles[sel_idx].folders.contains(&folder) {
-                                self.profiles[sel_idx].folders.push(folder);
-                                meta_dirty = true;
-                            }
-                        }
+                    if ui.button("Выбрать папки в дереве...").clicked() {
+                        self.folder_tree_dialog
+                            .open_with(&self.profiles[sel_idx].folders);
                     }
+                    
 
                     ui.label("Расширения (пусто или * = все файлы):");
                     if ui
@@ -1786,6 +1786,14 @@ impl eframe::App for FileSearcherApp {
                 });
             }
         });
+
+        if let Some(chosen_folders) = self.folder_tree_dialog.show(ctx) {
+            if self.selected_profile_idx < self.profiles.len() {
+                self.profiles[self.selected_profile_idx].folders = chosen_folders;
+                self.profiles[self.selected_profile_idx].save_meta();
+            }
+        }
+        
     }
 }
 
