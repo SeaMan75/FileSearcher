@@ -43,8 +43,10 @@ impl SearchIndex {
         let path_field = sb.add_text_field("path", STRING | STORED);
         let line_field = sb.add_u64_field("line", STORED);
         let schema = sb.build();
+
         std::fs::create_dir_all(index_path)
             .map_err(|e| tantivy::TantivyError::IoError(e.into()))?;
+
         let index = Index::create_in_dir(index_path, schema)?;
         Ok(Self {
             index,
@@ -71,6 +73,7 @@ impl SearchIndex {
         let qp = QueryParser::for_index(&self.index, vec![self.content_field]);
         let query = qp.parse_query(q)?;
         let top = searcher.search(&query, &TopDocs::with_limit(1000))?;
+
         let mut res: BTreeMap<String, Vec<(u64, String)>> = BTreeMap::new();
         for (_s, addr) in top {
             let d: TantivyDocument = searcher.doc(addr)?;
@@ -155,7 +158,7 @@ struct FileSearcherApp {
     cancel_confirm: bool,
     search_history: Vec<String>,
     show_history: bool,
-    scroll_to_line: Option<u64>,
+    target_scroll_line: Option<u64>,
 }
 
 impl Default for FileSearcherApp {
@@ -176,8 +179,9 @@ impl Default for FileSearcherApp {
             cancel_confirm: false,
             search_history: Vec::new(),
             show_history: false,
-            scroll_to_line: None,
+            target_scroll_line: None, // <-- замените scroll_to_first_match: false на это
         };
+
         if let Ok(data) = std::fs::read_to_string(CONFIG_FILE) {
             let all_lines: Vec<&str> = data.lines().collect();
             let mut idx = 0;
@@ -248,6 +252,7 @@ impl FileSearcherApp {
             })
             .filter(|s| !s.is_empty())
             .collect();
+
         self.save_config();
         let folders = self.folders.clone();
         let index_path = PathBuf::from(&self.index_path);
@@ -264,6 +269,7 @@ impl FileSearcherApp {
         self.cancel_confirm = false;
         self.status = "Собираю список файлов…".to_string();
         self.results.clear();
+
         thread::spawn(move || {
             let _ = std::fs::remove_dir_all(&index_path);
             let idx = match SearchIndex::new(&index_path) {
@@ -275,6 +281,7 @@ impl FileSearcherApp {
                     return;
                 }
             };
+
             let mut files: Vec<PathBuf> = Vec::new();
             for f in &folders {
                 if stop.load(Ordering::Relaxed) {
@@ -288,6 +295,7 @@ impl FileSearcherApp {
                 p.finished = true;
                 return;
             }
+
             progress.lock().unwrap().phase = Some(Phase::Indexing);
             let mut writer = match idx.index.writer(50_000_000) {
                 Ok(w) => w,
@@ -345,21 +353,16 @@ impl FileSearcherApp {
         }
     }
 
-    fn load_file_preview(
-        &mut self,
-        path: &str,
-        matched: &[(u64, String)],
-        target_line: Option<u64>,
-    ) {
+    fn load_file_preview(&mut self, path: &str, matched: &[(u64, String)], target_line: u64) {
         self.selected_file = Some(path.to_string());
         if let Ok(c) = std::fs::read_to_string(path) {
             self.file_content = c;
             self.matched_lines = matched.iter().map(|(n, _)| *n).collect();
-            self.scroll_to_line = target_line;
+            self.target_scroll_line = Some(target_line);
         } else {
             self.file_content = "Не удалось прочитать файл".to_string();
             self.matched_lines.clear();
-            self.scroll_to_line = None;
+            self.target_scroll_line = None;
         }
     }
 }
@@ -376,6 +379,7 @@ impl eframe::App for FileSearcherApp {
                 (p.done, p.total, p.phase, p.finished, p.error.clone())
             };
             let stopped = self.stop.load(Ordering::Relaxed);
+
             egui::TopBottomPanel::top("index_bar").show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     match phase {
@@ -415,6 +419,7 @@ impl eframe::App for FileSearcherApp {
                     });
                 });
             });
+
             if finished {
                 self.is_indexing = false;
                 self.status = match err {
@@ -433,6 +438,7 @@ impl eframe::App for FileSearcherApp {
                 ui.heading("FileSearcher");
                 ui.separator();
                 ui.heading("Настройки");
+
                 ui.label("Папки для индексации:");
                 for folder in self.folders.clone() {
                     ui.horizontal(|ui| {
@@ -455,12 +461,15 @@ impl eframe::App for FileSearcherApp {
                         }
                     }
                 }
+
                 ui.add_space(8.0);
                 ui.label("Расширения (через запятую, пусто = все):");
                 ui.text_edit_singleline(&mut self.extensions);
+
                 ui.add_space(8.0);
                 ui.label("Путь к индексу:");
                 ui.text_edit_singleline(&mut self.index_path);
+
                 ui.add_space(8.0);
                 let can_index = !self.is_indexing && !self.folders.is_empty();
                 if ui
@@ -469,8 +478,10 @@ impl eframe::App for FileSearcherApp {
                 {
                     self.run_indexing();
                 }
+
                 ui.separator();
                 ui.heading("Поиск");
+
                 ui.horizontal(|ui| {
                     let response = ui.add_sized(
                         [250.0, 20.0],
@@ -488,15 +499,18 @@ impl eframe::App for FileSearcherApp {
                         self.run_search();
                     }
                 });
+
                 if self.show_history && !self.search_history.is_empty() {
                     egui::Frame::popup(&ctx.style()).show(ui, |ui| {
                         ui.set_max_width(280.0);
                         let mut clicked_hist: Option<String> = None;
                         let mut clear_clicked = false;
                         for (idx, hist) in self.search_history.iter().enumerate() {
-                            if ui.button(hist).clicked() {
-                                clicked_hist = Some(hist.clone());
-                            }
+                            ui.push_id(idx, |ui| {
+                                if ui.button(hist).clicked() {
+                                    clicked_hist = Some(hist.clone());
+                                }
+                            });
                             if idx < 5 {
                                 ui.separator();
                             }
@@ -516,6 +530,7 @@ impl eframe::App for FileSearcherApp {
                         }
                     });
                 }
+
                 ui.add_space(8.0);
                 ui.label(&self.status);
                 ui.separator();
@@ -529,32 +544,25 @@ impl eframe::App for FileSearcherApp {
                             .next()
                             .or_else(|| path.rsplit('/').next())
                             .unwrap_or(path);
-                        ui.collapsing(name, |ui| {
-                            ui.label(path.as_str());
-                            for (ln, content) in lines {
-                                let t = format!("{:>4}: {}", ln + 1, content);
-                                ui.push_id(format!("res_{}_{}", path, ln), |ui| {
-                                    if ui.button(&t).clicked() {
-                                        clicked = Some((path.clone(), lines.clone(), *ln));
-                                    }
-                                });
-                            }
+                        ui.push_id(path, |ui| {
+                            ui.collapsing(name, |ui| {
+                                ui.label(path.as_str());
+                                for (idx, (ln, content)) in lines.iter().enumerate() {
+                                    let t = format!("{:>4}: {}", ln + 1, content);
+                                    ui.push_id((ln, idx), |ui| {
+                                        if ui.button(&t).clicked() {
+                                            clicked = Some((path.clone(), lines.clone(), *ln));
+                                        }
+                                    });
+                                }
+                            });
                         });
                     }
                 });
-                if let Some((path, lines, target)) = clicked {
-                    self.load_file_preview(&path, &lines, Some(target));
+                if let Some((path, lines, target_ln)) = clicked {
+                    self.load_file_preview(&path, &lines, target_ln);
                 }
             });
-
-        let highlight_words: Vec<String> = self
-            .query
-            .trim_matches('"')
-            .split_whitespace()
-            .map(|s| s.to_lowercase())
-            .collect();
-        let target = self.scroll_to_line;
-        let mut reset_scroll = false;
 
         egui::CentralPanel::default().show(ctx, |ui| {
             if let Some(ref path) = self.selected_file {
@@ -564,14 +572,27 @@ impl eframe::App for FileSearcherApp {
                 });
                 ui.separator();
 
+                let highlight_words: Vec<String> = self
+                    .query
+                    .trim_matches('"')
+                    .split_whitespace()
+                    .map(|s| s.to_lowercase())
+                    .collect();
+
                 egui::ScrollArea::vertical()
                     .auto_shrink(false)
                     .show(ui, |ui| {
-                        let mut target_rect: Option<egui::Rect> = None;
+                        let mut target_y = None;
                         for (i, line) in self.file_content.lines().enumerate() {
-                            let is_match = self.matched_lines.contains(&(i as u64));
+                            let line_num = i as u64;
+                            let is_match = self.matched_lines.contains(&line_num);
+                            let y_top = ui.cursor().min.y;
+
+                            if self.target_scroll_line == Some(line_num) {
+                                target_y = Some(y_top);
+                            }
+
                             if is_match && !highlight_words.is_empty() {
-                                let y_top = ui.cursor().min.y;
                                 ui.add_space(4.0);
                                 ui.horizontal(|ui| {
                                     ui.label(
@@ -633,20 +654,19 @@ impl eframe::App for FileSearcherApp {
                                     }
                                 });
                                 ui.add_space(4.0);
-                                let y_bottom = ui.cursor().max.y;
-                                if target == Some(i as u64) {
-                                    target_rect = Some(egui::Rect::from_min_max(
-                                        egui::pos2(0.0, y_top - 80.0),
-                                        egui::pos2(ui.available_width(), y_bottom + 80.0),
-                                    ));
-                                }
                             } else {
                                 ui.label(format!("{:>4}: {}", i + 1, line));
                             }
                         }
-                        if let Some(r) = target_rect {
-                            ui.scroll_to_rect(r, Some(egui::Align::Center));
-                            reset_scroll = true;
+                        if let Some(y) = target_y {
+                            ui.scroll_to_rect(
+                                egui::Rect::from_min_max(
+                                    egui::pos2(0.0, y),
+                                    egui::pos2(ui.available_width(), y + 20.0),
+                                ),
+                                Some(egui::Align::Center),
+                            );
+                            self.target_scroll_line = None;
                         }
                     });
             } else {
@@ -655,10 +675,6 @@ impl eframe::App for FileSearcherApp {
                 });
             }
         });
-
-        if reset_scroll || target.is_some() {
-            self.scroll_to_line = None;
-        }
     }
 }
 
