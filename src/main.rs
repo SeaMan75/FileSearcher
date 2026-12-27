@@ -1243,6 +1243,8 @@ impl eframe::App for FileSearcherApp {
 
             egui::TopBottomPanel::top("index_bar").show(ctx, |ui| {
                 ui.horizontal(|ui| {
+                    ui.spinner();
+                    let bar_width = (ui.available_width() - 110.0).max(120.0);
                     match phase {
                         Some(Phase::Indexing) => {
                             let frac = if total > 0 {
@@ -1250,10 +1252,17 @@ impl eframe::App for FileSearcherApp {
                             } else {
                                 0.0
                             };
-                            ui.add(egui::ProgressBar::new(frac).text(format!(
-                                "[{}] Обработано: {} из найденных {}",
-                                cur_name, done, total
-                            )));
+                            let text = if total > 0 && done >= total {
+                                format!("[{}] Финализация индекса на диске ({})…", cur_name, done)
+                            } else {
+                                format!("[{}] Обработано: {} из найденных {}", cur_name, done, total)
+                            };
+                            ui.add(
+                                egui::ProgressBar::new(frac)
+                                    .desired_width(bar_width)
+                                    .animate(true)
+                                    .text(text),
+                            );
                         }
                         None => {
                             ui.label("Подготовка…");
@@ -1277,6 +1286,7 @@ impl eframe::App for FileSearcherApp {
                     });
                 });
             });
+
 
             if finished {
                 self.is_indexing = false;
@@ -1444,24 +1454,47 @@ impl eframe::App for FileSearcherApp {
 
                     let mut meta_dirty = false;
                     let folders_clone = self.profiles[sel_idx].folders.clone();
-                    for folder in folders_clone {
-                        ui.horizontal(|ui| {
-                            let short = folder
-                                .file_name()
-                                .map(|n| n.to_string_lossy().to_string())
-                                .unwrap_or_else(|| folder.to_string_lossy().to_string());
-                            ui.label(short)
-                                .on_hover_text(folder.to_string_lossy().to_string());
-                            if ui.small_button("x").clicked() {
-                                self.profiles[sel_idx].folders.retain(|f| f != &folder);
-                                meta_dirty = true;
-                            }
+
+                    if !folders_clone.is_empty() {
+                        egui::Frame::group(ui.style()).show(ui, |ui| {
+                            egui::ScrollArea::vertical()
+                                .id_salt("selected_folders_scroll")
+                                .max_height(88.0)
+                                .auto_shrink([false, true])
+                                .show(ui, |ui| {
+                                    for folder in folders_clone {
+                                        ui.horizontal(|ui| {
+                                            let short = folder
+                                                .file_name()
+                                                .map(|n| n.to_string_lossy().to_string())
+                                                .unwrap_or_else(|| {
+                                                    folder.to_string_lossy().to_string()
+                                                });
+                                            ui.label(format!("📁 {}", short))
+                                                .on_hover_text(folder.to_string_lossy().to_string());
+                                            ui.with_layout(
+                                                egui::Layout::right_to_left(egui::Align::Center),
+
+                                                |ui| {
+                                                    if ui.small_button("✖").clicked() {
+                                                        self.profiles[sel_idx]
+                                                            .folders
+                                                            .retain(|f| f != &folder);
+                                                        meta_dirty = true;
+                                                    }
+                                                },
+                                            );
+                                        });
+                                    }
+                                });
                         });
                     }
+
                     if ui.button("Выбрать папки в дереве...").clicked() {
                         self.folder_tree_dialog
                             .open_with(&self.profiles[sel_idx].folders);
                     }
+
                     
 
                     ui.label("Расширения (пусто или * = все файлы):");
